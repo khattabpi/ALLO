@@ -1,0 +1,293 @@
+"""Consistency tests for the monitoring stack.
+
+* Kubernetes runs the exporter copy embedded in k8s/monitoring/telecom-exporter.yaml;
+  it must be byte-identical to scripts/telecom-exporter.py (the documented source).
+* The exporter output must be valid Prometheus text exposition: one malformed
+  line makes Prometheus reject the whole scrape.
+* With nothing observable (no cluster, no UERANSIM), network functions must be
+  reported down, never up, and every metric an alert rule or Grafana panel uses
+  must still have samples.
+
+Run from the repository root:  python3 -m unittest discover -s tests -v
+No cluster, network service or root access is needed: every external command
+the exporter runs is replaced by a stub that fails.
+"""
+import importlib.util
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import types
+import unittest
+
+import yaml
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXPORTER = os.path.join(REPO_ROOT, "scripts", "telecom-exporter.py")
+MONITORING = os.path.join(REPO_ROOT, "k8s", "monitoring")
+
+METRIC = r'[a-zA-Z_:][a-zA-Z0-9_:]*'
+LABEL = r'[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\\n]|\\.)*"'
+SAMPLE_RE = re.compile(rf'^({METRIC})(\{{{LABEL}(?:,{LABEL})*\}})? (\S+)$')
+TYPE_RE = re.compile(rf'^# TYPE ({METRIC}) (counter|gauge|histogram|summary|untyped)$')
+HELP_RE = re.compile(rf'^# HELP ({METRIC}) .*$')
+
+# Tokens in PromQL / Grafana expressions that are not metric names.
+PROMQL_KEYWORDS = {
+    "sum", "rate", "irate", "increase", "by", "on", "without", "ignoring", "group_left",
+    "group_right", "avg", "min", "max", "count", "absent", "and", "or", "unless", "bool",
+    "offset", "histogram_quantile", "time", "vector", "scalar", "clamp_min", "clamp_max",
+    "round", "abs", "delta", "deriv", "topk", "bottomk", "avg_over_time", "max_over_time",
+    "min_over_time", "sum_over_time", "count_over_time", "changes", "resets", "sort",
+    "sort_desc", "ceil", "floor", "label_replace", "predict_linear", "quantile",
+}
+NOT_FROM_EXPORTER = {"up", "ALERTS", "ALERTS_FOR_STATE"}
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def load_exporter():
+    """Import the exporter with every external dependency unavailable."""
+    os.environ["RTPENGINE_HOST"] = "127.0.0.1"
+    os.environ["RTPENGINE_PORT"] = str(free_udp_port())
+    os.environ["PCSCF_HOST"] = "127.0.0.1"
+    os.environ["PCSCF_PORT"] = str(free_udp_port())
+    os.environ["KPI_FILE"] = os.path.join(tempfile.gettempdir(), "allo-test-no-such-kpi-file.json")
+    spec = importlib.util.spec_from_file_location("allo_exporter_under_test", EXPORTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def no_cluster(cmd, *args, **kwargs):
+        # kubectl / docker / ip netns fail with no output; counting commands
+        # (pgrep -c, grep -c) print 0 and exit 1 when nothing matches.
+        text = str(cmd)
+        counting = text.startswith("pgrep -c") or "grep -c" in text
+        return subprocess.CompletedProcess(cmd, 1, stdout="0\n" if counting else "", stderr="")
+
+    module.subprocess = types.SimpleNamespace(run=no_cluster)
+    return module
+
+
+def metric_names(expr):
+    expr = re.sub(r'\{[^}]*\}', "", expr)          # label matchers
+    expr = re.sub(r'"[^"]*"', "", expr)            # string literals
+    expr = re.sub(r'\[[^\]]*\]', "", expr)         # range selectors
+    expr = re.sub(r'\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)', "", expr)
+    names = set()
+    for token in re.findall(METRIC, expr):
+        if token in PROMQL_KEYWORDS or token.startswith("$") or re.fullmatch(r'\d+[smhdwy]?', token):
+            continue
+        names.add(token)
+    return names
+
+
+def alert_rules():
+    for doc in yaml.safe_load_all(read_text(os.path.join(MONITORING, "prometheus-alert-rules.yaml"))):
+        if not doc or doc.get("kind") != "ConfigMap":
+            continue
+        for content in doc["data"].values():
+            for group in yaml.safe_load(content).get("groups", []):
+                for rule in group.get("rules", []):
+                    yield rule
+
+
+def dashboard_exprs():
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "expr" and isinstance(value, str):
+                    yield value
+                else:
+                    yield from walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from walk(value)
+
+    yield from walk(json.loads(read_text(os.path.join(MONITORING, "dashboard-telecom-overview.json"))))
+    for doc in yaml.safe_load_all(read_text(os.path.join(MONITORING, "grafana-dashboard-configmap.yaml"))):
+        if doc and doc.get("kind") == "ConfigMap":
+            for key, value in (doc.get("data") or {}).items():
+                if key.endswith(".json"):
+                    yield from walk(json.loads(value))
+
+
+def parse_exposition(text):
+    """Strict parser for the subset of the text format the exporter produces.
+
+    Returns {metric_name: [(labels, value), ...]} and raises AssertionError on any
+    line Prometheus would reject.
+    """
+    types_seen, samples, series = {}, {}, set()
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line:
+            continue
+        if line.startswith("#"):
+            type_match = TYPE_RE.match(line)
+            if type_match:
+                if type_match.group(1) in types_seen:
+                    raise AssertionError(f"line {number}: duplicate TYPE for {type_match.group(1)}")
+                types_seen[type_match.group(1)] = type_match.group(2)
+            elif not HELP_RE.match(line):
+                raise AssertionError(f"line {number}: malformed comment: {line!r}")
+            continue
+        match = SAMPLE_RE.match(line)
+        if not match:
+            raise AssertionError(f"line {number}: malformed sample: {line!r}")
+        name, labels, value = match.group(1), match.group(2) or "", match.group(3)
+        try:
+            float(value)
+        except ValueError:
+            raise AssertionError(f"line {number}: non-numeric value: {line!r}")
+        if name not in types_seen:
+            raise AssertionError(f"line {number}: sample for {name} before its # TYPE line")
+        if (name, labels) in series:
+            raise AssertionError(f"line {number}: duplicate series {name}{labels}")
+        series.add((name, labels))
+        samples.setdefault(name, []).append((labels, float(value)))
+    return samples
+
+
+class ExporterConfigMapSyncTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.exporter = load_exporter()
+        cls.output = cls.exporter.generate_prometheus_metrics()
+        cls.samples = parse_exposition(cls.output)
+
+    def test_configmap_embeds_exporter_source_verbatim(self):
+        docs = [d for d in yaml.safe_load_all(read_text(os.path.join(MONITORING, "telecom-exporter.yaml"))) if d]
+        cm = next(d for d in docs if d["kind"] == "ConfigMap")
+        self.assertEqual(read_text(EXPORTER), cm["data"]["telecom-exporter.py"],
+                         "k8s/monitoring/telecom-exporter.yaml is out of sync: "
+                         "run python3 scripts/sync-exporter-configmap.py")
+
+    def test_sync_script_check_mode_agrees(self):
+        res = subprocess.run(["python3", os.path.join(REPO_ROOT, "scripts", "sync-exporter-configmap.py"), "--check"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+
+    def test_exposition_output_parses(self):
+        self.assertGreater(len(self.samples), 30)
+        for name, values in self.samples.items():
+            for labels, value in values:
+                self.assertTrue(math.isfinite(value), f"{name}{labels} = {value}")
+
+    def test_nf_status_is_down_not_up_when_deployments_unreadable(self):
+        nf = self.samples.get("open5gs_5gc_nf_status", [])
+        self.assertEqual(11, len(nf), "one sample per configured NF")
+        self.assertEqual({0.0}, {v for _, v in nf}, "unobservable NFs must be reported 0, not 1")
+
+    def test_nf_status_exception_fallback_is_zero(self):
+        module = load_exporter()
+
+        def broken_kubectl(cmd, *args, **kwargs):
+            if "kubectl get deploy" in str(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout="{not json", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="0\n" if "-c" in str(cmd) else "", stderr="")
+
+        module.subprocess = types.SimpleNamespace(run=broken_kubectl)
+        core = module.query_5g_core_status()
+        self.assertEqual(11, len(core["nfs"]))
+        self.assertTrue(all(info["status"] == 0 for info in core["nfs"].values()), core["nfs"])
+
+    def test_nf_status_reflects_ready_replicas(self):
+        module = load_exporter()
+        deploys = {"items": [{"metadata": {"name": "open5gs-amf"}, "status": {"readyReplicas": 1}},
+                             {"metadata": {"name": "open5gs-smf"}, "status": {}}]}
+
+        def kubectl(cmd, *args, **kwargs):
+            if "kubectl get deploy" in str(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(deploys), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        module.subprocess = types.SimpleNamespace(run=kubectl)
+        nfs = module.query_5g_core_status()["nfs"]
+        self.assertEqual(1, nfs["amf"]["status"])
+        self.assertEqual(0, nfs["smf"]["status"])
+        self.assertEqual(0, nfs["nrf"]["status"])
+
+    def test_n2_state_measured_from_log_when_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_log, bad_log = os.path.join(tmp, "ok.log"), os.path.join(tmp, "bad.log")
+            with open(ok_log, "w") as f:
+                f.write("[ngap] [info] NG Setup procedure is successful\n")
+            with open(bad_log, "w") as f:
+                f.write("[sctp] [error] Connection refused\n")
+            self.assertEqual(1, self.exporter.gnb_n2_state(ok_log))
+            self.assertEqual(0, self.exporter.gnb_n2_state(bad_log))
+            self.assertEqual(self.exporter.N2_SCENARIO_VALUE,
+                             self.exporter.gnb_n2_state(os.path.join(tmp, "missing.log")))
+
+    def test_no_sample_claims_icscf_or_scscf_up_without_pod_data(self):
+        self.assertNotRegex(self.output, r'(?m)^ims_sip_server_status\{component="(icscf|scscf)"\}')
+        self.assertRegex(self.output, r'(?m)^ims_sip_server_status\{component="pcscf"\} 0$')
+        self.assertRegex(self.output, r'(?m)^ims_sip_registered_subscribers\{[^}]*\} 0$')
+
+    @staticmethod
+    def referenced_metrics():
+        referenced = {}
+        for rule in alert_rules():
+            for name in metric_names(rule["expr"]):
+                referenced.setdefault(name, set()).add("alert " + rule.get("alert", "?"))
+        for expr in dashboard_exprs():
+            for name in metric_names(expr):
+                referenced.setdefault(name, set()).add("dashboard")
+        return {n: s for n, s in referenced.items() if n not in NOT_FROM_EXPORTER}
+
+    def test_alert_and_dashboard_metrics_emitted_without_cluster(self):
+        referenced = self.referenced_metrics()
+        self.assertGreater(len(referenced), 20, "expression parser found too few metric names")
+        # Per-pod series exist only for pods the exporter can list; everything
+        # else must have samples even when nothing at all is observable.
+        missing = {n: sorted(s) for n, s in referenced.items()
+                   if n not in self.samples and not n.startswith("k8s_infra_")}
+        self.assertEqual({}, missing, "metrics used by alerts/dashboards but not emitted")
+
+    def test_alert_and_dashboard_metrics_emitted_with_pod_list(self):
+        module = load_exporter()
+
+        def pod(name, app):
+            return {"metadata": {"name": name, "labels": {"app": app}},
+                    "status": {"phase": "Running", "containerStatuses": [{"ready": True, "restartCount": 0}]}}
+
+        pods = {"open5gs": {"items": [pod("open5gs-amf-0", "open5gs-amf")]},
+                "ims": {"items": [pod("kamailio-icscf-0", "kamailio-icscf"),
+                                  pod("kamailio-scscf-0", "kamailio-scscf")]}}
+
+        def pods_only(cmd, *args, **kwargs):
+            for ns, body in pods.items():
+                if f"kubectl get pods -n {ns} -o json" in str(cmd):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="0\n" if str(cmd).startswith("pgrep -c") else "",
+                                               stderr="")
+
+        module.subprocess = types.SimpleNamespace(run=pods_only)
+        samples = parse_exposition(module.generate_prometheus_metrics())
+        missing = {n: sorted(s) for n, s in self.referenced_metrics().items() if n not in samples}
+        self.assertEqual({}, missing, "metrics used by alerts/dashboards but not emitted")
+        self.assertIn(('{component="icscf"}', 1.0), samples["ims_sip_server_status"])
+
+    def test_unrated_usage_alert_uses_aggregated_difference(self):
+        rule = next(r for r in alert_rules() if r.get("alert") == "ChargingUnratedUsageHigh")
+        self.assertEqual("(sum(charging_cdr_records_total) - sum(charging_usage_rated_total)) > 50",
+                         rule["expr"].strip())
+        for r in alert_rules():
+            # One-to-one matching on an empty label set fails as soon as the left
+            # side has more than one series.
+            self.assertNotIn("on()", r["expr"].replace(" ", ""), r.get("alert"))
+
+
+if __name__ == "__main__":
+    unittest.main()

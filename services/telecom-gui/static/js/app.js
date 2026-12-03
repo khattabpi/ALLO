@@ -279,7 +279,38 @@ const app = {
     return String(value ?? "—").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
   },
 
+  csrfToken: null,
+
+  // State-changing requests must carry the server's CSRF token (X-CSRF-Token).
+  // The server injects it into index.html; if the server restarted since the
+  // page loaded, the token is fetched again once and the request retried.
+  async csrfFetch(url, options = {}) {
+    if (!this.csrfToken) {
+      const meta = document.querySelector('meta[name="allo-csrf-token"]');
+      this.csrfToken = meta ? meta.getAttribute("content") : "";
+    }
+    const send = () => fetch(url, {
+      ...options,
+      credentials: "same-origin",
+      headers: { ...(options.headers || {}), "X-CSRF-Token": this.csrfToken || "" }
+    });
+    let res = await send();
+    if (res.status === 403) {
+      const body = await res.clone().json().catch(() => ({}));
+      if (body.code === "csrf_token_invalid") {
+        const tokenRes = await fetch("/api/csrf-token", { credentials: "same-origin" });
+        if (tokenRes.ok) {
+          this.csrfToken = (await tokenRes.json()).csrf_token || "";
+          res = await send();
+        }
+      }
+    }
+    return res;
+  },
+
   formatNumber(value, digits = 2) {
+    // null/undefined mean "source unavailable" and must not render as 0.00.
+    if (value === null || value === undefined || value === "") return "—";
     return Number.isFinite(Number(value)) ? Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }) : "—";
   },
 
@@ -657,9 +688,9 @@ const app = {
             <div class="sub-balance-box">
               <div class="balance-header">
                 <span class="balance-title">Prepaid Balance</span>
-                <span class="balance-amount">${(sub.balance?.available || 0).toFixed(2)} ${sub.balance?.currency || 'LAB'}</span>
+                <span class="balance-amount">${this.formatNumber(sub.balance?.available)} ${sub.balance?.currency || 'LAB'}</span>
               </div>
-              ${(sub.balance?.available || 0) <= 0.50 ? `
+              ${sub.balance?.available != null && sub.balance.available <= 0.50 ? `
                 <div class="badge-low-balance" style="margin-top: 0.35rem; display: inline-block;">
                   LOW BALANCE: Recharge required for usage
                 </div>
@@ -687,8 +718,8 @@ const app = {
             <div style="font-size: 0.72rem; color: var(--text-muted);">${sub.rate_plan} • Serving: ${sub.serving_plmn}</div>
           </div>
           <div style="text-align: right;">
-            <div style="font-weight: 700; font-family: var(--font-mono); color: var(--accent-blue-text);">${(sub.balance?.available || 0).toFixed(2)} LAB</div>
-            <div style="font-size: 0.7rem; color: var(--text-muted);">Consumed: ${(sub.balance?.consumed || 0).toFixed(2)} LAB</div>
+            <div style="font-weight: 700; font-family: var(--font-mono); color: var(--accent-blue-text);">${this.formatNumber(sub.balance?.available)} LAB</div>
+            <div style="font-size: 0.7rem; color: var(--text-muted);">Consumed: ${this.formatNumber(sub.balance?.consumed)} LAB</div>
           </div>
         </div>
       `).join("");
@@ -794,18 +825,22 @@ const app = {
     const recTopups = document.getElementById("rec-topups");
     const recEquation = document.getElementById("rec-equation");
 
-    if (auditHeadline) auditHeadline.textContent = `Financial Reconciliation: ${rec.status}`;
-    if (recAccounts) recAccounts.textContent = rec.accounts_audited ?? rec.audited_accounts ?? 4;
-    if (recAnomalies) recAnomalies.textContent = rec.anomalies_count !== undefined ? rec.anomalies_count : 0;
-    if (recTopups) recTopups.textContent = `${(rec.total_topups !== undefined ? rec.total_topups : 105.02).toFixed(2)} LAB`;
+    // Missing fields mean the charging service did not answer: show "—", never seed values.
+    if (auditHeadline) auditHeadline.textContent = `Financial Reconciliation: ${rec.status || "UNKNOWN"}`;
+    if (recAccounts) recAccounts.textContent = rec.accounts_audited ?? rec.audited_accounts ?? "—";
+    if (recAnomalies) recAnomalies.textContent = rec.anomalies_count ?? "—";
+    if (recTopups) recTopups.textContent = `${this.formatNumber(rec.total_topups)} LAB`;
 
-    const avail = rec.total_available !== undefined ? rec.total_available : 0;
-    const consumed = rec.total_consumed !== undefined ? rec.total_consumed : 0;
-    const reserved = rec.total_reserved !== undefined ? rec.total_reserved : 0;
+    const haveTotals = typeof rec.total_available === "number" && typeof rec.total_consumed === "number";
+    const avail = haveTotals ? rec.total_available : 0;
+    const consumed = haveTotals ? rec.total_consumed : 0;
+    const reserved = typeof rec.total_reserved === "number" ? rec.total_reserved : 0;
     const totalCalculated = avail + consumed + reserved;
-    
+
     if (recEquation) {
-      if (reserved > 0) {
+      if (!haveTotals) {
+        recEquation.textContent = "—";
+      } else if (reserved > 0) {
         recEquation.textContent = `${totalCalculated.toFixed(2)} LAB (Avail: ${avail.toFixed(2)} + Cons: ${consumed.toFixed(2)} + Res: ${reserved.toFixed(2)})`;
       } else {
         recEquation.textContent = `${totalCalculated.toFixed(2)} LAB (Avail: ${avail.toFixed(2)} + Consumed: ${consumed.toFixed(2)})`;
@@ -902,7 +937,7 @@ const app = {
 
     try {
       if (duration === "manual") {
-        const res = await fetch("/api/actions/start-call", {
+        const res = await app.csrfFetch("/api/actions/start-call", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ caller, callee, duration: "manual" })
@@ -914,7 +949,7 @@ const app = {
         this.showToast(`Active call connected (UE${caller} -> UE${callee}). Click Hang Up when ready.`, "info");
       } else {
         this.showToast(`Starting ${duration}s call (UE${caller} -> UE${callee})...`, "info");
-        const res = await fetch("/api/actions/trigger-call", {
+        const res = await app.csrfFetch("/api/actions/trigger-call", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ caller, callee, duration })
@@ -933,7 +968,7 @@ const app = {
     if (hudStatus) hudStatus.textContent = "TERMINATING VIA SIP BYE...";
 
     try {
-      const res = await fetch("/api/actions/hangup-call", {
+      const res = await app.csrfFetch("/api/actions/hangup-call", {
         method: "POST",
         headers: { "Content-Type": "application/json" }
       });
@@ -1085,7 +1120,7 @@ const app = {
     if (reference_id) payload.reference_id = reference_id;
 
     try {
-      const res = await fetch("/api/actions/recharge", {
+      const res = await app.csrfFetch("/api/actions/recharge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
@@ -1106,33 +1141,59 @@ const app = {
   },
 
   async calculateQuote() {
+    // Element IDs must match the "Quote Simulator Modal" in index.html.
     const accSelect = document.getElementById("quote-account-select");
-    const srvSelect = document.getElementById("quote-service-select");
-    const dstSelect = document.getElementById("quote-dest-select");
-    const untInput = document.getElementById("quote-units");
+    const srvSelect = document.getElementById("quote-service-type");
+    const dstSelect = document.getElementById("quote-dest-type");
+    const untInput = document.getElementById("quote-duration");
+    const box = document.getElementById("quote-result-container");
+    if (!accSelect || !srvSelect || !dstSelect || !untInput) {
+      this.showToast("Quote form is not available on this page", "error");
+      return;
+    }
 
     const account_id = accSelect.value;
     const service_type = srvSelect.value;
     const destination = dstSelect.value;
-    const duration = parseFloat(untInput.value) || 60.0;
+    const enteredUnits = parseFloat(untInput.value);
+    if (!Number.isFinite(enteredUnits) || enteredUnits <= 0) {
+      this.showToast("Please provide a positive number of units", "error");
+      return;
+    }
+    // The form asks for MB for data; the charging API rates data in bytes on the
+    // DNN-specific internet tariff.
+    const isData = service_type === "data";
+    const payload = {
+      account_id,
+      service_type,
+      destination,
+      duration: isData ? Math.round(enteredUnits * 1048576) : enteredUnits
+    };
+    if (isData) payload.dnn = "internet";
 
     try {
-      const res = await fetch("/api/actions/quote", {
+      const res = await app.csrfFetch("/api/actions/quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account_id, service_type, destination, duration })
+        body: JSON.stringify(payload)
       });
 
       const data = await res.json();
       if (res.ok) {
-        const box = document.getElementById("quote-result-box");
-        if (box) box.style.display = "block";
-
-        document.getElementById("qr-tariff").textContent = data.tariff_id || "N/A";
-        document.getElementById("qr-setup").textContent = `${(data.setup_charge || 0).toFixed(4)} LAB`;
-        document.getElementById("qr-usage").textContent = `${(data.usage_charge || 0).toFixed(4)} LAB (${data.units_rated || duration} units)`;
-        document.getElementById("qr-total").textContent = `${(data.estimated_total_charge || data.total_charge || 0).toFixed(4)} LAB`;
+        const unitLabel = isData ? "bytes" : "s";
+        const rows = [
+          ["Tariff", data.tariff_id || "N/A"],
+          ["Destination", data.destination_type || destination],
+          ["Billable units", `${data.billable_units ?? "—"} ${unitLabel}`],
+          ["Setup charge", `${this.formatNumber(data.setup_charge, 4)} LAB`],
+          ["Usage charge", `${this.formatNumber(data.usage_charge, 4)} LAB`]
+        ];
+        if (box) {
+          box.innerHTML = `<div class="recharge-preview-box">${rows.map(([k, v]) => `<div class="recharge-preview-row"><span>${this.escapeHtml(k)}:</span><strong>${this.escapeHtml(v)}</strong></div>`).join("")}<div class="recharge-preview-row recharge-preview-total"><span>Total charge:</span><strong>${this.escapeHtml(`${this.formatNumber(data.total_charge, 4)} LAB`)}</strong></div></div>`;
+          box.style.display = "block";
+        }
       } else {
+        if (box) box.style.display = "none";
         this.showToast(`Quote failed: ${data.message || data.error}`, "error");
       }
     } catch (e) {
@@ -1143,10 +1204,12 @@ const app = {
   async runReconciliation() {
     this.showToast("Running financial ledger reconciliation...", "info");
     try {
-      const res = await fetch("/api/actions/reconcile", { method: "POST" });
+      const res = await app.csrfFetch("/api/actions/reconcile", { method: "POST" });
       const data = await res.json();
       this.renderReconciliation(data);
-      this.showToast(`Reconciliation complete: ${data.status} (0 anomalies)`, "success");
+      const anomalies = data.anomalies_count ?? "unknown";
+      this.showToast(`Reconciliation complete: ${data.status || "UNKNOWN"} (${anomalies} anomalies)`,
+        data.status === "PASS" ? "success" : "error");
     } catch (e) {
       this.showToast(`Reconciliation error: ${e.message}`, "error");
     }

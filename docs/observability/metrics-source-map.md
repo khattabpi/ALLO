@@ -34,6 +34,25 @@ This document maps every metric defined in [`metrics-model.md`](metrics-model.md
 | `k8s_infra_container_restarts_total` | Kubernetes Pods (`open5gs`, `ims`) | `kubectl -n <ns> get pods -l app=<app> -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}'` | `0` (stable) |
 
 ### 3.2 5G Core Metrics
+
+> **Implementation status (current `scripts/telecom-exporter.py`).** The tables in
+> this section describe the intended data sources. In the shipped exporter,
+> `open5gs_5gc_nf_status` (deployment readiness) and the I-/S-CSCF status (pod
+> readiness) are measured as described; if the deployment list cannot be read,
+> every NF is published as `0` so NF-down alerts fire rather than a constant "up".
+> `open5gs_5gc_registered_ues`, `open5gs_5gc_active_pdu_sessions` and
+> `open5gs_5gc_pfcp_n4_status` are emitted as fixed lab scenario values (their
+> `# HELP` text says so): the `pgrep` / `ip netns` counts are computed but not
+> published, and they would read 0 inside the exporter pod anyway because UERANSIM
+> runs on the host, outside the kind node's PID and network namespaces.
+> `open5gs_5gc_ngap_n2_associations` is read from the UERANSIM gNB log when the
+> exporter can open it (exporter run on the host); the in-cluster exporter mounts
+> the kind node's `/tmp`, not the host's, so it publishes the scenario value `1`.
+> The same applies to the QoE gauges, which come from `/tmp/kpi-latest.json` when
+> present and otherwise carry built-in baseline values. Enabling Open5GS's built-in
+> Prometheus metrics endpoints on the AMF/SMF is the reliable way to measure these
+> values in-cluster.
+
 | Metric | Source Component | Query / Extraction Command | Expected Baseline Value |
 |---|---|---|---|
 | `open5gs_5gc_nf_status{nf_name="amf"}` | Home AMF Deployment | `kubectl -n open5gs get deploy/open5gs-amf -o jsonpath='{.status.readyReplicas}'` | `1` |

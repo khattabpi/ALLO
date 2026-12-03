@@ -15,12 +15,17 @@ Provides real-time REST APIs and static web hosting for the 5G-IMS-Lab GUI:
 
 import os
 import sys
+import hmac
 import json
+import math
+import secrets
+import ipaddress
 import time
 import re
 import socket
 import threading
 import subprocess
+import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -28,7 +33,9 @@ from socketserver import ThreadingMixIn
 
 # Configuration & Paths
 PORT = int(os.environ.get("GUI_PORT", 8088))
-HOST = os.environ.get("GUI_HOST", "0.0.0.0")
+# Loopback by default: the API can start calls and credit accounts without
+# authentication. Set GUI_HOST=0.0.0.0 explicitly to expose it on a lab network.
+HOST = os.environ.get("GUI_HOST", "127.0.0.1")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(BASE_DIR))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -42,6 +49,95 @@ GRAFANA_URL = os.environ.get("GRAFANA_URL", "http://172.19.0.2:30300")
 ACTIVE_CALL_LOCK = threading.Lock()
 ACTIVE_CALL_PROCESS = None
 ACTIVE_CALL_META = {}
+
+# Privileged lab actions (IMS calls, KPI measurement) need root for the UE
+# network namespaces. Preferred: run the GUI as root or grant a sudoers
+# NOPASSWD rule for scripts/test-ims-call.sh and scripts/measure-kpis.sh.
+# Alternatively export ALLO_SUDO_PASSWORD before starting the GUI. No password
+# is ever stored in the repository or placed on a command line.
+SUDO_PASSWORD = os.environ.pop("ALLO_SUDO_PASSWORD", None) or None  # not inherited by child processes
+STOP_CALL_FLAG = "/tmp/stop_ims_call.flag"
+VALID_UES = ("1", "2", "3")
+MAX_CALL_SECONDS = 3600
+
+
+def privileged_argv(argv):
+    """Prefix an argument vector with sudo unless already running as root."""
+    if os.geteuid() == 0:
+        return list(argv)
+    if SUDO_PASSWORD:
+        return ["sudo", "-S", "-p", "", "--", *argv]
+    return ["sudo", "-n", "--", *argv]
+
+
+def _sudo_stdin():
+    return SUDO_PASSWORD + "\n" if (SUDO_PASSWORD and os.geteuid() != 0) else None
+
+
+def run_privileged(argv, timeout):
+    """Run a fixed argument vector (never a shell string) with root privileges."""
+    secret = _sudo_stdin()
+    stdin_kw = {"input": secret} if secret else {"stdin": subprocess.DEVNULL}
+    return subprocess.run(privileged_argv(argv), capture_output=True, text=True, timeout=timeout,
+                          **stdin_kw)
+
+
+def clear_stop_flag():
+    """Remove the call stop flag; it is usually root-owned (created via sudo touch)."""
+    try:
+        os.remove(STOP_CALL_FLAG)
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        try:
+            run_privileged(["rm", "-f", STOP_CALL_FLAG], timeout=5.0)
+        except Exception:
+            pass  # test-ims-call.sh also removes a stale flag when it starts
+
+
+def popen_privileged(argv):
+    """Start a long-running privileged process; stdout and stderr are merged."""
+    proc = subprocess.Popen(privileged_argv(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    try:
+        secret = _sudo_stdin()
+        if secret:
+            proc.stdin.write(secret)
+        proc.stdin.close()
+    except OSError:
+        pass
+    return proc
+
+
+def normalize_ue(value):
+    """Map '1', 'ue1', 'UE-1', 1 ... to '1'; anything else to None."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().lower().replace("-", "")
+    if text.startswith("ue"):
+        text = text[2:]
+    return text if text in VALID_UES else None
+
+
+def parse_call_duration(value, allow_manual):
+    """Validate a call duration request argument.
+
+    Returns None when not supplied, "manual" for continuous calls (when
+    allowed) or a positive number of seconds formatted for the call script.
+    Raises ValueError for anything else, so request data never reaches a
+    command line unvalidated.
+    """
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    if isinstance(value, bool):
+        raise ValueError("invalid duration")
+    text = str(value).strip().lower()
+    if allow_manual and text in ("manual", "inf", "continuous"):
+        return "manual"
+    seconds = float(text)
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > MAX_CALL_SECONDS:
+        raise ValueError("invalid duration")
+    return f"{seconds:g}"
 
 UE_CONFIGS = [
     {
@@ -107,6 +203,18 @@ def http_get_json(url, timeout=2.5):
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Telecom-GUI/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # The service answered: keep its JSON body. The charging API reports a
+        # failed reconciliation as HTTP 500 with the full audit report, which
+        # must reach the dashboard as FAIL rather than as "offline".
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            body = None
+        if isinstance(body, dict):
+            body.setdefault("_http_status", e.code)
+            return body
+        return {"error": f"HTTP {e.code}: {e.reason}", "_http_status": e.code}
     except Exception as e:
         return {"error": str(e), "_offline": True}
 
@@ -153,12 +261,55 @@ def query_prometheus(expr):
     return []
 
 
+def prometheus_values(expr):
+    """Return [(labels, float_value)] for an instant query; [] when unavailable."""
+    values = []
+    for r in query_prometheus(expr):
+        try:
+            values.append((r.get("metric", {}), float(r.get("value", [0, "nan"])[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return [(m, v) for m, v in values if math.isfinite(v)]
+
+
+def prometheus_scalar(expr, agg=max):
+    """Aggregate an instant query to one number, or None when there is no data."""
+    vals = [v for _, v in prometheus_values(expr)]
+    return agg(vals) if vals else None
+
+
+def up_down_unknown(values):
+    """Summarise 0/1 status samples: UP (all 1), DOWN (any 0) or UNKNOWN (no data)."""
+    if not values:
+        return "UNKNOWN"
+    return "UP" if all(v >= 1 for v in values) else "DOWN"
+
+
+def mos_rating(mos):
+    if mos is None:
+        return None
+    if mos >= 4.0:
+        return "Excellent"
+    if mos >= 3.6:
+        return "Good"
+    if mos >= 3.1:
+        return "Fair"
+    return "Poor"
+
+
 def get_netns_stats(imsi, dnn, psi):
-    """Fetch real byte/packet counters for a UE TUN interface in network namespace."""
+    """Fetch real byte/packet counters for a UE TUN interface in network namespace.
+
+    Entering a network namespace requires root. When the GUI runs as a normal
+    user the session state cannot be observed, so it is reported as UNKNOWN
+    with no counters instead of as DOWN.
+    """
     ns = f"ueransim-{imsi}-{dnn}-{psi}"
+    if os.geteuid() != 0:
+        return {"active": None, "rx_bytes": None, "tx_bytes": None, "ns": ns}
     try:
-        cmd = f"ip netns exec {ns} ip -s link show uesimtun0 2>/dev/null"
-        res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=1.5)
+        res = subprocess.run(["ip", "netns", "exec", ns, "ip", "-s", "link", "show", "uesimtun0"],
+                             capture_output=True, text=True, timeout=1.5)
         if res.returncode == 0:
             lines = res.stdout.splitlines()
             rx_bytes, tx_bytes = 0, 0
@@ -175,6 +326,12 @@ def get_netns_stats(imsi, dnn, psi):
     except Exception:
         pass
     return {"active": False, "rx_bytes": 0, "tx_bytes": 0, "ns": ns}
+
+
+def session_status(stats):
+    if stats["active"] is None:
+        return "UNKNOWN"
+    return "UP" if stats["active"] else "DOWN"
 
 
 def get_kamailio_cdrs(limit=25):
@@ -198,18 +355,135 @@ except Exception as e:
     return []
 
 
+# ----------------------------------------------------------------------------
+# Network exposure & CSRF protection
+# ----------------------------------------------------------------------------
+# The API is unauthenticated, so it is only safe while other machines and other
+# web sites open in the operator's browser cannot drive it:
+#   * bind: loopback unless GUI_ALLOW_REMOTE=1 explicitly accepts the exposure;
+#   * Host: only known names are served, which defeats DNS rebinding;
+#   * state-changing requests need a same-origin Origin / Referer /
+#     Sec-Fetch-Site and the per-process CSRF token in X-CSRF-Token. A custom
+#     header cannot be sent cross-site without a CORS preflight, which this
+#     server never grants, so a cross-site form or fetch() cannot supply it;
+#   * request bodies must be JSON, and pages may not be framed (clickjacking).
+ALLOW_REMOTE = os.environ.get("GUI_ALLOW_REMOTE", "").strip() == "1"
+CSRF_HEADER = "X-CSRF-Token"
+CSRF_TOKEN = secrets.token_urlsafe(32)
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+def is_loopback_host(host):
+    host = (host or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def host_entry(value, port):
+    """Normalise 'name', 'name:port', '[v6]', '[v6]:port' or a bare IPv6 address to a Host header value."""
+    value = (value or "").strip().lower()
+    if not value:
+        return None
+    if value.startswith("["):
+        return value if "]:" in value else f"{value}:{port}"
+    if value.count(":") == 1:
+        return value
+    if ":" in value:
+        return f"[{value}]:{port}"
+    return f"{value}:{port}"
+
+
+def allowed_host_headers(port, bind_host, extra):
+    """Host header values this server answers to: loopback names, the bind address and GUI_ALLOWED_HOSTS."""
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    if bind_host and bind_host not in ("0.0.0.0", "::"):
+        hosts.add(host_entry(bind_host, port))
+    for item in (extra or "").split(","):
+        entry = host_entry(item, port)
+        if entry:
+            hosts.add(entry)
+    return hosts
+
+
+def bind_rejection(host, allow_remote):
+    """Error message when binding to ``host`` would expose the API unintentionally, else None."""
+    if is_loopback_host(host) or allow_remote:
+        return None
+    return (f"Refusing to listen on {host}: the Control Center API is unauthenticated and can start "
+            "calls and credit accounts. Keep the default GUI_HOST=127.0.0.1, or set GUI_ALLOW_REMOTE=1 "
+            "to accept exposing it on that interface (and list the names clients use in GUI_ALLOWED_HOSTS).")
+
+
+ALLOWED_HOSTS = allowed_host_headers(PORT, HOST, os.environ.get("GUI_ALLOWED_HOSTS", ""))
+CSRF_META = f'<meta name="allo-csrf-token" content="{CSRF_TOKEN}">'.encode("ascii")
+
+
 class TelecomApiHandler(BaseHTTPRequestHandler):
     """HTTP Request Handler for Telecom Operations Control Center."""
 
     def end_headers(self):
-        # Enable CORS for local development and direct access
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        # The Control Center UI is served from this same origin, so no CORS
+        # headers are sent: other web pages open in the operator's browser must
+        # not be able to read this API or send it pre-flighted JSON requests.
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "same-origin")
         super().end_headers()
 
+    def request_rejection(self):
+        """Return (status, code, message) when the request must be refused, else None."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in ALLOWED_HOSTS:
+            return (403, "host_not_allowed",
+                    f"Host '{host}' is not served here; add it to GUI_ALLOWED_HOSTS if clients use that name")
+        if self.command in SAFE_METHODS:
+            return None
+        own_origins = (f"http://{host}", f"https://{host}")
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return 403, "cross_site_request", "Cross-site requests are not accepted"
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            if origin.strip().lower() not in own_origins:
+                return 403, "origin_not_allowed", "Request Origin does not match this server"
+        else:
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                parts = urllib.parse.urlsplit(referer)
+                if f"{parts.scheme}://{parts.netloc}".lower() not in own_origins:
+                    return 403, "referer_not_allowed", "Request Referer does not match this server"
+        supplied = (self.headers.get(CSRF_HEADER) or "").encode("latin-1", "replace")
+        if not hmac.compare_digest(supplied, CSRF_TOKEN.encode("ascii")):
+            return (403, "csrf_token_invalid",
+                    f"Missing or invalid {CSRF_HEADER} header (GET /api/csrf-token returns the token)")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return 400, "bad_content_length", "Invalid Content-Length"
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return 415, "unsupported_media_type", "Request bodies must be sent as application/json"
+        return None
+
+    def guard(self):
+        """Reply with an error and return False for requests that fail request_rejection()."""
+        rejection = self.request_rejection()
+        if rejection is None:
+            return True
+        status, code, message = rejection
+        self.reply_json({"error": True, "code": code, "message": message, "status": status}, status=status)
+        return False
+
     def do_OPTIONS(self):
+        if not self.guard():
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -235,12 +509,17 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         return {}
 
     def do_GET(self):
+        if not self.guard():
+            return
         url_path = self.path.split("?")[0]
 
         # ------------------------------------------------------------------
         # API Routes
         # ------------------------------------------------------------------
-        if url_path == "/api/overview":
+        if url_path == "/api/csrf-token":
+            # Readable only by same-origin pages (no CORS) on an allowed Host.
+            self.reply_json({"csrf_token": CSRF_TOKEN, "header": CSRF_HEADER})
+        elif url_path == "/api/overview":
             self.handle_api_overview()
         elif url_path == "/api/subscribers":
             self.handle_api_subscribers()
@@ -273,6 +552,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
             self.serve_static(url_path)
 
     def do_POST(self):
+        # Every POST endpoint either changes lab state (calls, top-ups, KPI runs)
+        # or proxies to the charging API, so all of them require the CSRF checks.
+        if not self.guard():
+            return
         url_path = self.path.split("?")[0]
 
         if url_path == "/api/actions/trigger-call":
@@ -297,11 +580,17 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     # ----------------------------------------------------------------------
 
     def handle_api_overview(self):
-        """Aggregate high-level health, subscribers, calls, revenue, and KPIs."""
-        # 1. Erlang Charging Summary
-        erlang_health = http_get_json(f"{ERLANG_CHARGING_URL}/health", timeout=1.5)
+        """Aggregate high-level health, subscribers, calls, revenue, and KPIs.
+
+        Every value comes from a live source (charging API, Prometheus,
+        Alertmanager, Kamailio). When a source is unavailable the field is
+        null / "UNKNOWN" instead of a plausible-looking default.
+        """
+        # 1. Charging Summary
+        charging_health = http_get_json(f"{ERLANG_CHARGING_URL}/health", timeout=1.5)
         accounts_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=1.5)
         reconcile_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/reconciliation", timeout=1.5)
+        charging_up = charging_health.get("status") == "UP"
 
         total_avail = 0.0
         total_consumed = 0.0
@@ -314,72 +603,81 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
             total_reserved += float(acc.get("balance_reserved", 0.0))
             if acc.get("status") == "ACTIVE":
                 active_accounts += 1
+        have_accounts = "accounts" in accounts_data
 
         # 2. Prometheus Telemetry Indicators
-        nf_status_res = query_prometheus("open5gs_5gc_nf_status")
-        up_nfs = [r.get("metric", {}).get("nf_name", "") for r in nf_status_res if r.get("value", [0, 0])[1] == "1"]
+        nf_status_res = prometheus_values("open5gs_5gc_nf_status")
+        up_nfs = [m.get("nf_name", "") for m, v in nf_status_res if v >= 1]
+        if not nf_status_res:
+            core_status = "UNKNOWN"
+        elif len(up_nfs) == len(nf_status_res):
+            core_status = "UP"
+        else:
+            core_status = "DEGRADED"
 
-        mos_res = query_prometheus("qoe_telecom_mos_estimated")
-        mos_val = float(mos_res[0].get("value", [0, 4.41])[1]) if mos_res else 4.41
+        ims_values = [v for _, v in prometheus_values("ims_sip_server_status")]
+        ims_values += [v for _, v in prometheus_values("ims_rtp_proxy_status")]
+        reg_values = prometheus_values("ims_sip_subscriber_reg_status")
 
-        jitter_res = query_prometheus("qoe_telecom_jitter_ms")
-        jitter_val = float(jitter_res[0].get("value", [0, 0.25])[1]) if jitter_res else 0.25
-
-        cssr_res = query_prometheus("qoe_telecom_cssr_percent")
-        cssr_val = float(cssr_res[0].get("value", [0, 100.0])[1]) if cssr_res else 100.0
-
-        pdd_res = query_prometheus("qoe_telecom_pdd_seconds")
-        pdd_val = float(pdd_res[0].get("value", [0, 0.018])[1]) if pdd_res else 0.018
+        mos_val = prometheus_scalar("qoe_telecom_mos_estimated", agg=min)
+        jitter_val = prometheus_scalar("qoe_telecom_jitter_ms")
+        cssr_val = prometheus_scalar("qoe_telecom_cssr_percent", agg=min)
+        pdd_val = prometheus_scalar("qoe_telecom_pdd_seconds")
+        loss_val = prometheus_scalar("qoe_telecom_packet_loss_ratio")
 
         alerts_data = http_get_json(f"{ALERTMANAGER_URL}/api/v2/alerts", timeout=1.5)
-        active_alerts = len(alerts_data) if isinstance(alerts_data, list) else 0
+        active_alerts = len(alerts_data) if isinstance(alerts_data, list) else None
 
         # 3. Recent Call Record
         cdrs = get_kamailio_cdrs(limit=5)
 
+        # OPERATIONAL requires a healthy charging service and every observed 5GC
+        # NF up; IMS state is reported separately under "ims".
+        degraded = (not charging_up) or core_status != "UP"
         response = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "status": "OPERATIONAL",
+            "status": "DEGRADED" if degraded else "OPERATIONAL",
             "core_5g": {
-                "status": "UP" if len(up_nfs) >= 8 else "DEGRADED",
-                "active_nfs_count": len(up_nfs),
-                "total_nfs_count": 12,
+                "status": core_status,
+                "active_nfs_count": len(up_nfs) if nf_status_res else None,
+                "total_nfs_count": len(nf_status_res) if nf_status_res else None,
                 "nfs_online": up_nfs
             },
             "ims": {
-                "status": "UP",
+                "status": up_down_unknown(ims_values),
                 "pcscf": "10.46.0.1:5060",
-                "icscf": "10.46.0.1:5060",
-                "scscf": "10.46.0.1:5060",
+                "icscf": "kamailio-icscf.ims.svc.cluster.local:5060",
+                "scscf": "kamailio-scscf.ims.svc.cluster.local:5060",
                 "rtpengine": "10.46.0.1:22222"
             },
             "subscribers": {
                 "total": len(UE_CONFIGS),
-                "online": 3,
-                "home_count": 2,
-                "roaming_count": 1
+                "online": sum(1 for _, v in reg_values if v >= 1) if reg_values else None,
+                "home_count": sum(1 for c in UE_CONFIGS if not c["roaming"]),
+                "roaming_count": sum(1 for c in UE_CONFIGS if c["roaming"])
             },
             "revenue": {
-                "status": erlang_health.get("status", "OFFLINE"),
+                "status": charging_health.get("status", "OFFLINE") if not charging_health.get("_offline") else "OFFLINE",
+                "service": charging_health.get("service"),
                 "currency": "LAB",
-                "total_available": round(total_avail, 4),
-                "total_consumed": round(total_consumed, 4),
-                "total_reserved": round(total_reserved, 4),
-                "active_accounts": active_accounts,
+                "total_available": round(total_avail, 4) if have_accounts else None,
+                "total_consumed": round(total_consumed, 4) if have_accounts else None,
+                "total_reserved": round(total_reserved, 4) if have_accounts else None,
+                "active_accounts": active_accounts if have_accounts else None,
                 "reconciliation_status": reconcile_data.get("status", "UNKNOWN"),
-                "anomalies_count": reconcile_data.get("anomalies_count", 0)
+                "anomalies_count": reconcile_data.get("anomalies_count")
             },
             "qoe_kpis": {
-                "mos_score": round(mos_val, 2),
-                "mos_rating": "Excellent" if mos_val >= 4.0 else "Good",
-                "jitter_ms": round(jitter_val, 2),
-                "cssr_percent": round(cssr_val, 1),
-                "pdd_ms": round(pdd_val * 1000, 1),
-                "packet_loss_percent": 0.0
+                "mos_score": round(mos_val, 2) if mos_val is not None else None,
+                "mos_rating": mos_rating(mos_val),
+                "jitter_ms": round(jitter_val, 2) if jitter_val is not None else None,
+                "cssr_percent": round(cssr_val, 1) if cssr_val is not None else None,
+                "pdd_ms": round(pdd_val * 1000, 1) if pdd_val is not None else None,
+                "packet_loss_percent": round(loss_val * 100, 2) if loss_val is not None else None
             },
             "alerts": {
                 "active_firing": active_alerts,
-                "alertmanager_url": GRAFANA_URL
+                "alertmanager_url": ALERTMANAGER_URL
             },
             "recent_calls": cdrs[:3]
         }
@@ -414,7 +712,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                     "dnn": "internet",
                     "sst": 1,
                     "sd": "0xFFFFFF",
-                    "status": "UP" if netns_internet["active"] else "DOWN",
+                    "status": session_status(netns_internet),
                     "rx_bytes": netns_internet["rx_bytes"],
                     "tx_bytes": netns_internet["tx_bytes"],
                     "namespace": netns_internet["ns"]
@@ -424,17 +722,18 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                     "dnn": "ims",
                     "sst": 1,
                     "sd": "0xFFFFFF",
-                    "status": "UP" if netns_ims["active"] else "DOWN",
+                    "status": session_status(netns_ims),
                     "rx_bytes": netns_ims["rx_bytes"],
                     "tx_bytes": netns_ims["tx_bytes"],
                     "namespace": netns_ims["ns"]
                 },
                 "balance": {
                     "currency": acc.get("currency", "LAB"),
-                    "available": float(acc.get("balance_available", 0.0)),
-                    "consumed": float(acc.get("balance_consumed", 0.0)),
-                    "reserved": float(acc.get("balance_reserved", 0.0)),
-                    "status": acc.get("status", "ACTIVE")
+                    # No account record (charging service unreachable) -> unknown, not 0.0.
+                    "available": float(acc["balance_available"]) if "balance_available" in acc else None,
+                    "consumed": float(acc["balance_consumed"]) if "balance_consumed" in acc else None,
+                    "reserved": float(acc["balance_reserved"]) if "balance_reserved" in acc else None,
+                    "status": acc.get("status", "UNKNOWN")
                 }
             })
 
@@ -504,8 +803,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 "call_type": cdr.get("call_type", "Vo5G-SIP"),
                 "scenario": scenario,
                 "is_roaming": is_roaming,
-                "rtp_packets": 25,
-                "packet_loss": 0.0,
+                # Per-call RTP statistics are not stored in the CDR; report them as
+                # unknown rather than as a fixed packet count with zero loss.
+                "rtp_packets": None,
+                "packet_loss": None,
                 "codec": "G.711 PCMU (8000 Hz)",
                 "media_proxy": "RTPEngine on 10.46.0.1",
                 "charging": {
@@ -567,71 +868,99 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         self.reply_json(data)
 
     def handle_api_network_topology(self):
-        """Real-time topological architecture map and connection health."""
-        nf_status_res = query_prometheus("open5gs_5gc_nf_status")
-        nf_map = {}
-        for r in nf_status_res:
-            m = r.get("metric", {})
-            name = m.get("nf_name", "")
-            val = r.get("value", [0, 0])[1]
-            if name:
-                nf_map[name] = (val == "1")
+        """Topological architecture map with per-element status from live sources.
 
+        NF and IMS states come from Prometheus, gNodeB states from the local
+        UERANSIM processes and the charging state from its health endpoint;
+        anything that cannot be observed is reported as UNKNOWN.
+        """
+        nf_map = {m.get("nf_name", ""): v >= 1 for m, v in prometheus_values("open5gs_5gc_nf_status")}
+        ims_map = {m.get("component", ""): v >= 1 for m, v in prometheus_values("ims_sip_server_status")}
+        rtp_vals = [v for _, v in prometheus_values("ims_rtp_proxy_status")]
+        charging_h = http_get_json(f"{ERLANG_CHARGING_URL}/health", timeout=1.5)
+
+        def nf(name):
+            if name not in nf_map:
+                return "UNKNOWN"
+            return "UP" if nf_map[name] else "DOWN"
+
+        def ims(component):
+            if component not in ims_map:
+                return "UNKNOWN"
+            return "UP" if ims_map[component] else "DOWN"
+
+        def gnb(config_pattern):
+            try:
+                res = subprocess.run(["pgrep", "-f", f"nr-gnb.*{config_pattern}"], capture_output=True, timeout=1.0)
+                return "ACTIVE" if res.returncode == 0 else "DOWN"
+            except Exception:
+                return "UNKNOWN"
+
+        is_python = charging_h.get("service") == "charging-python"
         topology = {
             "cluster": {
                 "name": "open5gs-cluster (kind)",
                 "node_ip": "172.19.0.2",
-                "status": "READY"
+                "status": "READY" if nf_map else "UNKNOWN"
             },
             "ran": [
                 {
                     "name": "gNodeB-Home",
-                    "plmns": ["602/03", "602/04"],
+                    "plmns": ["602/03"],
                     "sctp_endpoint": "127.0.0.1:38412",
                     "amf_target": "172.19.0.2:38412",
-                    "status": "ACTIVE",
-                    "connected_ues": ["UE1", "UE2"]
+                    "status": gnb("gnb-home\\.yaml"),
+                    "connected_ues": ["UE1"]
+                },
+                {
+                    "name": "gNodeB-Home2",
+                    "plmns": ["602/04"],
+                    "sctp_endpoint": "127.0.0.3:38412",
+                    "amf_target": "172.19.0.2:38412",
+                    "status": gnb("gnb-home2\\.yaml"),
+                    "connected_ues": ["UE2"]
                 },
                 {
                     "name": "gNodeB-Visited",
                     "plmns": ["218/90 (BH Telecom Bosnia)"],
                     "sctp_endpoint": "127.0.0.2:38413",
                     "amf_target": "172.19.0.2:38413",
-                    "status": "ACTIVE",
+                    "status": gnb("gnb-visited\\.yaml"),
                     "connected_ues": ["UE3 (Roaming)"]
                 }
             ],
             "core_5g": [
-                {"nf": "AMF (Home)", "port": 38412, "status": "UP" if nf_map.get("amf", True) else "DOWN"},
-                {"nf": "V-AMF (Visited)", "port": 38413, "status": "UP" if nf_map.get("v_amf", True) else "DOWN"},
-                {"nf": "SMF (Home)", "port": 80, "status": "UP" if nf_map.get("smf", True) else "DOWN"},
-                {"nf": "V-SMF (Visited)", "port": 80, "status": "UP" if nf_map.get("v_smf", True) else "DOWN"},
-                {"nf": "UPF (GTP-U/PFCP)", "port": 2152, "pfcp_port": 8805, "status": "UP" if nf_map.get("upf", True) else "DOWN"},
-                {"nf": "UDM", "status": "UP" if nf_map.get("udm", True) else "DOWN"},
-                {"nf": "UDR", "status": "UP" if nf_map.get("udr", True) else "DOWN"},
-                {"nf": "AUSF", "status": "UP" if nf_map.get("ausf", True) else "DOWN"},
-                {"nf": "PCF", "status": "UP" if nf_map.get("pcf", True) else "DOWN"},
-                {"nf": "BSF", "status": "UP" if nf_map.get("bsf", True) else "DOWN"},
-                {"nf": "NRF", "status": "UP" if nf_map.get("nrf", True) else "DOWN"}
+                {"nf": "AMF (Home)", "port": 38412, "status": nf("amf")},
+                {"nf": "V-AMF (Visited)", "port": 38413, "status": nf("v_amf")},
+                {"nf": "SMF (Home)", "port": 7777, "status": nf("smf")},
+                {"nf": "V-SMF (Visited)", "port": 7777, "status": nf("v_smf")},
+                {"nf": "UPF (GTP-U/PFCP)", "port": 2152, "pfcp_port": 8805, "status": nf("upf")},
+                {"nf": "UDM", "status": nf("udm")},
+                {"nf": "UDR", "status": nf("udr")},
+                {"nf": "AUSF", "status": nf("ausf")},
+                {"nf": "PCF", "status": nf("pcf")},
+                {"nf": "BSF", "status": nf("bsf")},
+                {"nf": "NRF", "status": nf("nrf")}
             ],
             "ims": [
-                {"name": "P-CSCF (Proxy)", "sip_port": 5060, "ip": "10.46.0.1", "status": "UP"},
-                {"name": "I-CSCF (Interrogating)", "sip_port": 5060, "ip": "10.46.0.1", "status": "UP"},
-                {"name": "S-CSCF (Serving/Registrar)", "sip_port": 5060, "ip": "10.46.0.1", "status": "UP"},
-                {"name": "RTPEngine (Media Proxy)", "ng_port": 22222, "media_ports": "20000-20100", "ip": "10.46.0.1", "status": "UP"}
+                {"name": "P-CSCF (Proxy)", "sip_port": 5060, "ip": "10.46.0.1", "status": ims("pcscf")},
+                {"name": "I-CSCF (Interrogating)", "sip_port": 5060, "ip": "kamailio-icscf.ims.svc", "status": ims("icscf")},
+                {"name": "S-CSCF (Serving/Registrar)", "sip_port": 5060, "ip": "kamailio-scscf.ims.svc", "status": ims("scscf")},
+                {"name": "RTPEngine (Media Proxy)", "ng_port": 22222, "media_ports": "20000-20100", "ip": "10.46.0.1",
+                 "status": up_down_unknown(rtp_vals)}
             ],
             "charging_engine": {
-                "name": "Erlang/OTP Telecom Charging Service",
+                "name": "Python Charging Service (SQLite fallback)" if is_python else "Erlang/OTP Telecom Charging Service",
                 "port": 8085,
                 "node": "127.0.0.1",
-                "otp_release": "25",
-                "status": "UP"
+                "otp_release": charging_h.get("otp_release"),
+                "status": "UP" if charging_h.get("status") == "UP" else ("OFFLINE" if charging_h.get("_offline") else "DOWN")
             },
             "observability": {
                 "exporter": "http://172.19.0.2:9100/metrics",
-                "prometheus": "http://172.19.0.2:30090",
-                "grafana": "http://172.19.0.2:30300",
-                "alertmanager": "http://172.19.0.2:30093"
+                "prometheus": PROMETHEUS_URL,
+                "grafana": GRAFANA_URL,
+                "alertmanager": ALERTMANAGER_URL
             }
         }
         self.reply_json(topology)
@@ -644,7 +973,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
         self.reply_json({
             "gui_server": "UP",
-            "erlang_charging": "UP" if not charging_h.get("_offline") else "DOWN",
+            "erlang_charging": "UP" if charging_h.get("status") == "UP" else "DOWN",
             "prometheus": "UP" if prom_ready else "DOWN",
             "alertmanager": "UP" if am_ready else "DOWN"
         })
@@ -679,36 +1008,37 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     def handle_action_start_call(self):
         """Start a live interactive or continuous IMS voice call."""
         body = self.read_json_body()
-        caller = str(body.get("caller", "1")).replace("ue", "").replace("-", "")
-        callee = str(body.get("callee", "2")).replace("ue", "").replace("-", "")
-        duration = body.get("duration", "manual")
-
+        caller = normalize_ue(body.get("caller", "1"))
+        callee = normalize_ue(body.get("callee", "2"))
+        if caller is None or callee is None:
+            self.reply_error("caller and callee must be one of ue1, ue2, ue3", status=400)
+            return
         if caller == callee:
             self.reply_error("Caller and Callee must be different UEs", status=400)
             return
-
-        dur_arg = str(duration) if duration else "manual"
+        try:
+            dur_arg = parse_call_duration(body.get("duration", "manual"), allow_manual=True) or "manual"
+        except ValueError:
+            self.reply_error(f"duration must be 'manual' or a number of seconds between 0 and {MAX_CALL_SECONDS}", status=400)
+            return
         script_path = os.path.join(REPO_ROOT, "scripts", "test-ims-call.sh")
-        cmd = f"echo '12345' | sudo -S bash {script_path} {caller} {callee} {dur_arg}"
 
         # Clean old flags
-        if os.path.exists("/tmp/stop_ims_call.flag"):
-            try: os.remove("/tmp/stop_ims_call.flag")
-            except: pass
+        clear_stop_flag()
 
         global ACTIVE_CALL_PROCESS, ACTIVE_CALL_META
         with ACTIVE_CALL_LOCK:
             if ACTIVE_CALL_PROCESS and ACTIVE_CALL_PROCESS.poll() is None:
                 try:
-                    subprocess.run("echo '12345' | sudo -S touch /tmp/stop_ims_call.flag", shell=True)
+                    run_privileged(["touch", STOP_CALL_FLAG], timeout=5.0)
                     ACTIVE_CALL_PROCESS.wait(timeout=2.0)
-                except:
+                except Exception:
                     pass
-            ACTIVE_CALL_PROCESS = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ACTIVE_CALL_PROCESS = popen_privileged(["bash", script_path, caller, callee, dur_arg])
             ACTIVE_CALL_META = {
                 "caller": f"ue{caller}",
                 "callee": f"ue{callee}",
-                "duration": duration,
+                "duration": dur_arg,
                 "start_time": time.time()
             }
 
@@ -722,7 +1052,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
     def handle_action_hangup_call(self):
         """End an active continuous IMS voice call cleanly via SIP BYE."""
-        subprocess.run("echo '12345' | sudo -S touch /tmp/stop_ims_call.flag", shell=True)
+        try:
+            run_privileged(["touch", STOP_CALL_FLAG], timeout=5.0)
+        except Exception:
+            pass
 
         global ACTIVE_CALL_PROCESS, ACTIVE_CALL_META
         stdout = ""
@@ -731,15 +1064,19 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 try:
                     stdout, _ = ACTIVE_CALL_PROCESS.communicate(timeout=6.0)
                 except subprocess.TimeoutExpired:
-                    subprocess.run("echo '12345' | sudo -S pkill -9 -f run_callee.py || true", shell=True)
-                    subprocess.run("echo '12345' | sudo -S pkill -9 -f run_caller.py || true", shell=True)
+                    for helper in ("run_callee.py", "run_caller.py"):
+                        try:
+                            run_privileged(["pkill", "-9", "-f", helper], timeout=5.0)
+                        except Exception:
+                            pass
                 ACTIVE_CALL_PROCESS = None
+        stdout = stdout or ""
 
         # Clean active status
         try:
             with open("/tmp/active_call_status.json", "w") as f:
                 json.dump({"active": False, "state": "IDLE"}, f)
-        except:
+        except OSError:
             pass
 
         charge_m = re.search(r"Rated Charge:\s*([0-9.]+)\s*LAB\s*\(([^)]+)\)", stdout)
@@ -773,9 +1110,20 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         """Trigger a real IMS SIP/RTP voice call and Erlang charging event with full pair & duration support."""
         body = self.read_json_body()
         scenario = body.get("scenario", "")
-        caller = str(body.get("caller", "")).replace("ue", "").replace("-", "")
-        callee = str(body.get("callee", "")).replace("ue", "").replace("-", "")
-        duration = body.get("duration", None)
+        raw_caller, raw_callee = body.get("caller", ""), body.get("callee", "")
+        caller = normalize_ue(raw_caller) if str(raw_caller).strip() else ""
+        callee = normalize_ue(raw_callee) if str(raw_callee).strip() else ""
+        if caller is None or callee is None:
+            self.reply_error("caller and callee must be one of ue1, ue2, ue3", status=400)
+            return
+        if caller and callee and caller == callee:
+            self.reply_error("Caller and Callee must be different UEs", status=400)
+            return
+        try:
+            dur_arg = parse_call_duration(body.get("duration"), allow_manual=False)
+        except ValueError:
+            self.reply_error(f"duration must be a number of seconds between 0 and {MAX_CALL_SECONDS}", status=400)
+            return
 
         if scenario == "domestic" or (caller == "1" and callee == "2"):
             caller_arg, callee_arg = "1", "2"
@@ -795,24 +1143,20 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         elif scenario in ["cross-plmn-32", "ue3-ue2"] or (caller == "3" and callee == "2"):
             caller_arg, callee_arg = "3", "2"
             scenario_name = "Cross-PLMN Roaming Call (UE3 Bosnia 218/90 -> UE2 Egypt 602/04)"
-        elif caller and callee and caller != callee:
-            caller_arg, callee_arg = str(caller), str(callee)
-            scenario_name = f"Custom Call (UE{caller_arg} -> UE{callee_arg})"
         else:
             caller_arg, callee_arg = "1", "2"
             scenario_name = "Domestic Call (UE1 Egypt 602/03 -> UE2 Egypt 602/04)"
 
-        dur_arg = f" {duration}" if (duration is not None and str(duration).strip() != "") else ""
         script_path = os.path.join(REPO_ROOT, "scripts", "test-ims-call.sh")
-        cmd = f"echo '12345' | sudo -S bash {script_path} {caller_arg} {callee_arg}{dur_arg}"
+        argv = ["bash", script_path, caller_arg, callee_arg] + ([dur_arg] if dur_arg else [])
 
         # Dynamic timeout based on requested duration
-        req_dur = float(duration) if (duration and str(duration).replace('.','',1).isdigit()) else 1.0
+        req_dur = float(dur_arg) if dur_arg else 1.0
         timeout_limit = max(req_dur + 20.0, 30.0)
 
         start_time = time.time()
         try:
-            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout_limit)
+            res = run_privileged(argv, timeout=timeout_limit)
             elapsed = round(time.time() - start_time, 2)
             stdout = res.stdout
             success = (res.returncode == 0) and ("PASSED" in stdout or "ALL IMS REGISTRATIONS" in stdout)
@@ -842,7 +1186,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 "tariff_id": tariff_id,
                 "transaction_id": tx_id,
                 "new_available_balance": new_available,
-                "raw_output": stdout,
+                "raw_output": stdout if stdout else res.stderr,
                 "accounts": acc_data.get("accounts", [])
             })
         except subprocess.TimeoutExpired:
@@ -859,17 +1203,18 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         ref_id = body.get("reference_id") or body.get("idempotency_key") or body.get("ref_id")
         currency = body.get("currency")
 
-        if not account_id or amount is None:
+        if not isinstance(account_id, str) or not account_id or amount is None:
             self.reply_error("account_id and amount are required", status=400)
             return
 
-        if currency and currency.upper() != "LAB":
+        if currency is not None and (not isinstance(currency, str) or currency.upper() != "LAB"):
             self.reply_error(f"Unsupported currency '{currency}'. Only 'LAB' currency is supported.", status=400)
             return
 
         try:
+            if isinstance(amount, bool):
+                raise TypeError("bool is not an amount")
             amt_float = float(amount)
-            import math
             if math.isnan(amt_float) or math.isinf(amt_float):
                 self.reply_error("Amount must be a finite number", status=400)
                 return
@@ -884,7 +1229,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         if ref_id:
             payload["reference_id"] = str(ref_id)
 
-        url = f"{ERLANG_CHARGING_URL}/v1/accounts/{account_id}/topup"
+        url = f"{ERLANG_CHARGING_URL}/v1/accounts/{urllib.parse.quote(account_id, safe='')}/topup"
         data, status = http_post_json(url, payload)
         self.reply_json(data, status=status)
 
@@ -894,13 +1239,19 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         account_id = body.get("account_id", "acc-ue1")
         destination = body.get("destination", "domestic")
         service_type = body.get("service_type", "voice")
-        
+        dnn = body.get("dnn")
+
+        raw_duration = body.get("duration", 60.0)
         try:
-            duration = float(body.get("duration", 60.0))
-            if duration <= 0:
-                duration = 60.0
+            if isinstance(raw_duration, bool):
+                raise TypeError("bool is not a duration")
+            duration = float(raw_duration)
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError("negative duration")
         except (ValueError, TypeError):
-            duration = 60.0
+            # Same rule as the charging API's quote endpoint: a non-negative number.
+            self.reply_error("duration must be a non-negative number", status=400)
+            return
 
         url = f"{ERLANG_CHARGING_URL}/v1/rating/quote"
         payload = {
@@ -909,6 +1260,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
             "service_type": str(service_type),
             "duration": duration
         }
+        if dnn:
+            # Data tariffs are DNN-specific (internet / ims); without a DNN the
+            # charging API only matches DNN-agnostic tariffs.
+            payload["dnn"] = str(dnn)
         data, status = http_post_json(url, payload)
         self.reply_json(data, status=status)
 
@@ -920,9 +1275,8 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     def handle_action_measure_kpis(self):
         """Run measure-kpis.sh and return exact RFC 3550 & ITU-T G.107 telemetry."""
         script_path = os.path.join(REPO_ROOT, "scripts", "measure-kpis.sh")
-        cmd = f"echo '12345' | sudo -S bash {script_path} --json"
         try:
-            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=20.0)
+            res = run_privileged(["bash", script_path, "--json"], timeout=20.0)
             if res.returncode == 0 and res.stdout.strip():
                 # Extract JSON array from output
                 out = res.stdout.strip()
@@ -969,7 +1323,8 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         # Prevent directory traversal
         real_filepath = os.path.realpath(filepath)
         real_static_dir = os.path.realpath(STATIC_DIR)
-        if not real_filepath.startswith(real_static_dir) or not os.path.isfile(real_filepath):
+        inside_static = os.path.commonpath([real_filepath, real_static_dir]) == real_static_dir
+        if not inside_static or not os.path.isfile(real_filepath):
             # Fallback to index.html for SPA routing
             index_path = os.path.join(STATIC_DIR, "index.html")
             if os.path.exists(index_path):
@@ -984,6 +1339,9 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         try:
             with open(filepath, "rb") as f:
                 content = f.read()
+            if mime_type == "text/html":
+                # Hand the CSRF token to the same-origin page (js/app.js reads it).
+                content = content.replace(b"</head>", CSRF_META + b"\n</head>", 1)
             self.send_response(200)
             self.send_header("Content-Type", mime_type)
             self.send_header("Content-Length", str(len(content)))
@@ -994,6 +1352,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    refusal = bind_rejection(HOST, ALLOW_REMOTE)
+    if refusal:
+        print(f"[✗] {refusal}", file=sys.stderr)
+        sys.exit(2)
     print("=" * 70)
     print("  Open Telecom Lab — Telecom Operations & Revenue Control Center")
     print("=" * 70)
@@ -1002,6 +1364,9 @@ def main():
     print(f"  [+] Prometheus Telemetry:     {PROMETHEUS_URL}")
     print(f"  [+] Alertmanager:             {ALERTMANAGER_URL}")
     print(f"  [+] Grafana Proxy:            {GRAFANA_URL}")
+    if not is_loopback_host(HOST):
+        print(f"  [!] GUI_ALLOW_REMOTE=1: the unauthenticated API is reachable on {HOST}:{PORT}")
+        print(f"  [!] Accepted Host headers: {', '.join(sorted(ALLOWED_HOSTS))}")
     print("=" * 70)
 
     server = ThreadedHTTPServer((HOST, PORT), TelecomApiHandler)
