@@ -460,7 +460,22 @@ bash scripts/backup-lab.sh restore-mongo backups/<timestamp> --yes
 ~~~
 
 Run it as a user whose `kubectl` reaches the cluster. MongoDB and the CDR database
-have no persistent volume, so back up before restarting or re-applying those pods.
-Restoring MongoDB only inserts missing documents. CDR and charging databases are
-saved and verified, but putting them back is a manual step. The Erlang ledger file
+use persistent volumes (`mongodb-data`, `scscf-db`). They survive pod and node restarts,
+but not deletion of the kind cluster or of the claims.
+Restoring MongoDB only inserts missing documents, and CDRs are restored only into an
+empty table. Putting the charging databases back is a manual step. The Erlang ledger file
 is copied too; restore it with the service stopped.
+
+### Moving to persistent volumes
+
+`start-lab.sh` refuses to update a cluster that still keeps MongoDB or CDR data inside
+its pods, because the new volumes start empty.
+
+1. `bash scripts/backup-lab.sh backup`, and check the result.
+2. Run your usual `start-lab.sh` command with `ALLO_STORAGE_MIGRATION=backup-verified`.
+   It does not provision default subscribers in this mode.
+3. `bash scripts/backup-lab.sh restore-mongo <backup> --yes` puts your subscribers back.
+4. `bash scripts/backup-lab.sh restore-cdrs <backup> --yes`, before the first new call:
+   it refuses to write into a CDR table that already has records.
+
+For a stopped node, run `sudo bash scripts/backup-stopped-node.sh` before starting it.

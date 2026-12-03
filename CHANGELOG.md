@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ChargingUnratedUsageHigh` alert used an invalid one-to-one `on()` match.
 
 ### Added
+- Persistent volumes for MongoDB and the S-CSCF CDR database. `start-lab.sh` refuses to migrate an existing cluster until a backup is confirmed, and no longer rewrites existing subscribers. `scripts/backup-stopped-node.sh` backs up a stopped kind node.
 - `scripts/backup-lab.sh`: back up MongoDB, S-CSCF CDRs and the Python charging database, verify a backup, and re-insert missing subscribers without changing existing ones.
 - GitHub Actions workflow for the offline tests.
 - `tests/` Python unittest suite and the `charging_robustness_tests` / `charging_security_tests` EUnit modules.

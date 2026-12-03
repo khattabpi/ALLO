@@ -6,6 +6,8 @@
 #   backup-lab.sh verify DIR               checksums and SQLite integrity
 #   backup-lab.sh restore-mongo DIR --yes  insert subscribers missing from MongoDB;
 #                                          existing documents are never changed
+#   backup-lab.sh restore-cdrs DIR --yes   copy CDRs back; only into an empty CDR table,
+#                                          keeping row ids so no call is rated twice
 #
 # Backups contain subscriber keys: they are created mode 0700 under backups/
 # (git-ignored).
@@ -55,5 +57,18 @@ case "$CMD" in
     # No --drop: mongorestore only inserts, so existing subscribers are preserved.
     kubectl -n open5gs exec -i mongodb-0 -- mongorestore --archive --gzip --nsInclude 'open5gs.*' < "$DIR/open5gs.archive.gz"
     ;;
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  restore-cdrs)
+    [ -d "$DIR" ] && [ "${3:-}" = "--yes" ] || die "usage: $0 restore-cdrs DIR --yes"
+    verify "$DIR"
+    python3 -c 'import sqlite3,json,sys
+c=sqlite3.connect("file:%s?mode=ro"%sys.argv[1],uri=True); c.row_factory=sqlite3.Row
+print(json.dumps([dict(r) for r in c.execute("select * from cdrs order by id")]))' "$DIR/kamailio.sqlite" \
+      | kubectl -n ims exec -i deploy/kamailio-scscf -c scscf -- python3 -c 'import sqlite3,json,sys
+rows=json.load(sys.stdin); c=sqlite3.connect("/etc/kamailio/db/kamailio.sqlite",isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+if c.execute("select count(*) from cdrs").fetchone()[0]: sys.exit("CDR table is not empty: nothing changed")
+for r in rows: c.execute("insert into cdrs(%s) values(%s)"%(",".join(r),",".join("?"*len(r))),list(r.values()))
+c.execute("COMMIT"); print("[backup-lab] restored %d CDRs"%len(rows))'
+    ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac
