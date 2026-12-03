@@ -450,3 +450,17 @@ rm -f /tmp/ueransim-*.log /tmp/telecom-gui.* /tmp/erlang_charging.* /tmp/kpi-lat
   "
   ```
   Expected response: `1234_1 d6:result4:ponge`.
+
+## Backup and recovery
+
+~~~bash
+bash scripts/backup-lab.sh backup              # writes backups/<timestamp>/ and verifies it
+bash scripts/backup-lab.sh verify backups/<timestamp>
+bash scripts/backup-lab.sh restore-mongo backups/<timestamp> --yes
+~~~
+
+Run it as a user whose `kubectl` reaches the cluster. MongoDB and the CDR database
+have no persistent volume, so back up before restarting or re-applying those pods.
+Restoring MongoDB only inserts missing documents. CDR and charging databases are
+saved and verified, but putting them back is a manual step. The Erlang ledger is in
+memory only and cannot be backed up.

@@ -64,3 +64,6 @@ artifacts/
 /*.docx
 *.webm
 presentation_script/
+
+# Lab backups (contain subscriber keys)
+/backups/

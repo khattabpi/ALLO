@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Prometheus no longer runs with `--web.enable-lifecycle` (unauthenticated `/-/quit` and `/-/reload`); restart the deployment after changing its configuration.
 - Control Center: call and KPI actions no longer build root shell commands from request fields (unauthenticated command injection) and no longer embed a sudo password. Commands run as fixed argument vectors via `sudo -n`, a sudoers rule, or `ALLO_SUDO_PASSWORD`.
 - Control Center listens on `127.0.0.1` by default (`GUI_HOST` overrides) and no longer sends wildcard CORS headers.
 - Control Center: state-changing POSTs require a per-process CSRF token (`X-CSRF-Token`, served to the page and by `GET /api/csrf-token`), a same-origin `Origin`/`Referer`/`Sec-Fetch-Site` and a JSON body; every request requires an allowed `Host` (DNS rebinding); pages cannot be framed. A non-loopback `GUI_HOST` is refused unless `GUI_ALLOW_REMOTE=1`.
@@ -25,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ChargingUnratedUsageHigh` alert used an invalid one-to-one `on()` match.
 
 ### Added
+- `scripts/backup-lab.sh`: back up MongoDB, S-CSCF CDRs and the Python charging database, verify a backup, and re-insert missing subscribers without changing existing ones.
+- GitHub Actions workflow for the offline tests.
 - `tests/` Python unittest suite and the `charging_robustness_tests` / `charging_security_tests` EUnit modules.
 - `scripts/sync-exporter-configmap.py` to regenerate or check the exporter ConfigMap.
 
