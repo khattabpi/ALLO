@@ -46,7 +46,7 @@ for archive in "$B"/volume-*.tar.gz "$B"/writable-layer.tar.gz; do
     tar -xzf "$archive" -C "$OUT/cdr-$c/raw" --no-same-owner --wildcards --strip-components="$(tr -cd / <<<"$db" | wc -c)" "$db*"
     sqlite3 "$OUT/cdr-$c/raw/kamailio.sqlite" ".backup '$OUT/cdr-$c/kamailio.sqlite'"
     (cd "$OUT/cdr-$c" && sha256sum kamailio.sqlite > SHA256SUMS)
-    echo "[recover] cdr-$c: $(sqlite3 "$OUT/cdr-$c/kamailio.sqlite" 'select count(*)||" CDRs, last ended "||coalesce(max(end_time),"-") from cdrs')"
+    echo "[recover] cdr-$c: CDRs|last ended = $(sqlite3 "$OUT/cdr-$c/kamailio.sqlite" 'select count(*), max(end_time) from cdrs')"
   done < <(grep -E '/kamailio\.sqlite$' <<<"$list" || true)
 done
 [ "$n" -gt 0 ] || die "no MongoDB data found in the backup"
