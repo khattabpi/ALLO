@@ -149,6 +149,10 @@ apply_manifests() {
     log "Applying Prometheus, Alertmanager & Grafana manifests in ${REPO_ROOT}/k8s/monitoring/..."
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/namespace.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/rbac.yaml"
+    if ! kubectl -n monitoring get secret grafana-admin >/dev/null 2>&1; then
+      head -c 24 /dev/urandom | base64 | tr -d '\n/+=' \
+        | kubectl -n monitoring create secret generic grafana-admin --from-file=password=/dev/stdin
+    fi
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"

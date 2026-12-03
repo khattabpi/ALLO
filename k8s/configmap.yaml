@@ -71,8 +71,8 @@ data:
             - sst: 1
               sd: ffffff
       security:
-        integrity_order: [ NIA2, NIA1, NIA0 ]
-        ciphering_order: [ NEA0, NEA1, NEA2 ]
+        integrity_order: [ NIA2, NIA1 ]
+        ciphering_order: [ NEA2, NEA1 ]
 
   v-amf.yaml: |
     logger:
@@ -115,8 +115,8 @@ data:
             - sst: 1
               sd: ffffff
       security:
-        integrity_order: [ NIA2, NIA1, NIA0 ]
-        ciphering_order: [ NEA0, NEA1, NEA2 ]
+        integrity_order: [ NIA2, NIA1 ]
+        ciphering_order: [ NEA2, NEA1 ]
 
   ausf.yaml: |
     logger:

@@ -62,21 +62,25 @@ spec:
       labels:
         app: grafana
     spec:
-      serviceAccountName: telecom-monitoring
+      automountServiceAccountToken: false
       containers:
         - name: grafana
           image: grafana/grafana:10.4.0
           env:
+            # Created with a random password by start-lab.sh; never stored in git
             - name: GF_SECURITY_ADMIN_PASSWORD
-              value: "admin"
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: password
             - name: GF_AUTH_ANONYMOUS_ENABLED
               value: "true"
             - name: GF_AUTH_ANONYMOUS_ORG_ROLE
-              value: "Admin"
+              value: "Viewer"
             - name: GF_AUTH_DISABLE_LOGIN_FORM
               value: "false"
             - name: GF_SECURITY_ALLOW_EMBEDDING
-              value: "true"
+              value: "false"
             - name: GF_USERS_ALLOW_SIGN_UP
               value: "false"
             - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH

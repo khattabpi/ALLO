@@ -682,8 +682,7 @@ spec:
         app: telecom-exporter
     spec:
       hostNetwork: true
-      hostPID: true
-      serviceAccountName: telecom-monitoring
+      serviceAccountName: telecom-exporter
       containers:
         - name: exporter
           image: ims-node:latest
@@ -702,8 +701,6 @@ spec:
               value: "5060"
             - name: KPI_FILE
               value: "/tmp/kpi-latest.json"
-            - name: KUBECONFIG
-              value: "/etc/kubernetes/admin.conf"
           ports:
             - name: metrics
               containerPort: 9100
@@ -713,11 +710,9 @@ spec:
             - name: kubectl-bin
               mountPath: /usr/local/bin/kubectl
               readOnly: true
-            - name: kube-config
-              mountPath: /etc/kubernetes/admin.conf
-              readOnly: true
             - name: host-tmp
               mountPath: /tmp
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /readyz
@@ -738,9 +733,6 @@ spec:
         - name: kubectl-bin
           hostPath:
             path: /usr/bin/kubectl
-        - name: kube-config
-          hostPath:
-            path: /etc/kubernetes/admin.conf
         - name: host-tmp
           hostPath:
             path: /tmp

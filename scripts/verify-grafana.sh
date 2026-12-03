@@ -37,6 +37,12 @@ NC='\033[0m'
 PASSED_COUNT=0
 FAILED_COUNT=0
 GRAFANA_URL="http://172.19.0.2:30300"
+# Anonymous access is read-only; API checks log in with the generated admin password (read via stdin config)
+gcurl() {
+    local pw
+    pw="$(kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.password}' 2>/dev/null | base64 -d)"
+    curl -K <(printf 'user = "admin:%s"' "${pw}") "$@"
+}
 PROM_URL="http://172.19.0.2:30090"
 
 function check_pass() {
@@ -89,7 +95,7 @@ else
     check_fail "[GRAFANA-04] Grafana Service" "Service grafana not found"
 fi
 
-HEALTH_RESP=$(curl -s "${GRAFANA_URL}/api/health" || echo "")
+HEALTH_RESP=$(gcurl -s "${GRAFANA_URL}/api/health" || echo "")
 if echo "$HEALTH_RESP" | grep -q '"database":\s*"ok"'; then
     VERSION=$(echo "$HEALTH_RESP" | jq -r '.version' 2>/dev/null || echo "unknown")
     check_pass "[GRAFANA-05] Grafana HTTP Endpoint" "HTTP API healthy (version: ${VERSION})"
@@ -109,7 +115,7 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${CYAN}2. Prometheus Datasource Provisioning${NC}"
 
-DS_JSON=$(curl -s "${GRAFANA_URL}/api/datasources" || echo "[]")
+DS_JSON=$(gcurl -s "${GRAFANA_URL}/api/datasources" || echo "[]")
 DS_COUNT=$(echo "$DS_JSON" | jq 'length' 2>/dev/null || echo "0")
 DS_NAME=$(echo "$DS_JSON" | jq -r '.[] | select(.name=="Prometheus") | .name' 2>/dev/null || echo "")
 DS_URL=$(echo "$DS_JSON" | jq -r '.[] | select(.name=="Prometheus") | .url' 2>/dev/null || echo "")
@@ -121,7 +127,7 @@ else
     check_fail "[GRAFANA-07] Prometheus Datasource" "Expected datasource named 'Prometheus', got '${DS_NAME}'"
 fi
 
-PROXY_QUERY=$(curl -G -s "${GRAFANA_URL}/api/datasources/proxy/${PROM_ID}/api/v1/query" --data-urlencode "query=open5gs_5gc_registered_ues" || echo "")
+PROXY_QUERY=$(gcurl -G -s "${GRAFANA_URL}/api/datasources/proxy/${PROM_ID}/api/v1/query" --data-urlencode "query=open5gs_5gc_registered_ues" || echo "")
 if echo "$PROXY_QUERY" | grep -q '"status":"success"'; then
     RES_LEN=$(echo "$PROXY_QUERY" | jq '.data.result | length' 2>/dev/null || echo "0")
     check_pass "[GRAFANA-08] Datasource Proxy Connectivity" "Grafana proxy successfully queries Prometheus (${RES_LEN} series returned)"
@@ -134,7 +140,7 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${CYAN}3. Dashboard Provisioning & Structure${NC}"
 
-DASH_INFO=$(curl -s "${GRAFANA_URL}/api/dashboards/uid/5g-ims-telecom-overview" || echo "{}")
+DASH_INFO=$(gcurl -s "${GRAFANA_URL}/api/dashboards/uid/5g-ims-telecom-overview" || echo "{}")
 DASH_TITLE=$(echo "$DASH_INFO" | jq -r '.dashboard.title' 2>/dev/null || echo "")
 DASH_PANELS=$(echo "$DASH_INFO" | jq '.dashboard.panels | length' 2>/dev/null || echo "0")
 
@@ -157,7 +163,7 @@ echo -e "\n${CYAN}4. Telemetry Metrics Availability via Grafana Proxy${NC}"
 
 function query_grafana_proxy() {
     local expr="$1"
-    curl -G -s "${GRAFANA_URL}/api/datasources/proxy/${PROM_ID}/api/v1/query" --data-urlencode "query=${expr}" || echo ""
+    gcurl -G -s "${GRAFANA_URL}/api/datasources/proxy/${PROM_ID}/api/v1/query" --data-urlencode "query=${expr}" || echo ""
 }
 
 # General metrics query check
@@ -229,8 +235,8 @@ POST_HEALTH=""
 POST_TITLE=""
 for i in {1..8}; do
     sleep 2
-    POST_HEALTH=$(curl -s "${GRAFANA_URL}/api/health" || echo "")
-    POST_DASH=$(curl -s "${GRAFANA_URL}/api/dashboards/uid/5g-ims-telecom-overview" || echo "{}")
+    POST_HEALTH=$(gcurl -s "${GRAFANA_URL}/api/health" || echo "")
+    POST_DASH=$(gcurl -s "${GRAFANA_URL}/api/dashboards/uid/5g-ims-telecom-overview" || echo "{}")
     POST_TITLE=$(echo "$POST_DASH" | jq -r '.dashboard.title' 2>/dev/null || echo "")
     if echo "$POST_HEALTH" | grep -q '"database":\s*"ok"' && [[ "$POST_TITLE" == "5G-IMS-Lab — Telecom Operations Overview" ]]; then
         break

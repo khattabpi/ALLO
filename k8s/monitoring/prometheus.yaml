@@ -54,7 +54,7 @@ spec:
       labels:
         app: prometheus
     spec:
-      serviceAccountName: telecom-monitoring
+      automountServiceAccountToken: false
       containers:
         - name: prometheus
           image: prom/prometheus:v2.45.0

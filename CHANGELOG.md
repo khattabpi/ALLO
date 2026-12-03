@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Grafana: random admin password from a Secret instead of `admin`, anonymous role `Viewer` instead of `Admin`. AMFs no longer offer NEA0/NIA0. New clusters do not publish PFCP and bind N2 to loopback. The exporter uses its own service account (exec limited to the `ims` namespace) instead of the cluster `admin.conf`, without `hostPID`.
 - IMS: the P-CSCF rejects requests whose From identity did not register from that UE address, and the S-CSCF routes every leg through the P-CSCF, closing caller spoofing and P-CSCF bypass. UEs must re-register after a P-CSCF restart.
 - S-CSCF: SIP header values are escaped for SQLite (doubled quotes) in the CDR `INSERT`; a crafted Call-ID or From-tag could forge CDRs or copy a subscriber's SIP password into one. CDR text is also no longer pasted into Python source run as root (`collect-charging-records.sh`), into GUI HTML, or unescaped into exporter labels.
 - Prometheus no longer runs with `--web.enable-lifecycle` (unauthenticated `/-/quit` and `/-/reload`); restart the deployment after changing its configuration.
