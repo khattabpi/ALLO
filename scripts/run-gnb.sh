@@ -36,6 +36,8 @@ LOG_HOME="/tmp/ueransim-gnb-home.log"
 LOG_VISITED="/tmp/ueransim-gnb-visited.log"
 LOG_HOME2="/tmp/ueransim-gnb-home2.log"
 
+[ ! -x "${GNB_BIN}" ] && [ -x /usr/local/bin/nr-gnb ] && GNB_BIN=/usr/local/bin/nr-gnb
+
 if [ ! -x "${GNB_BIN}" ]; then
     echo "[-] Error: nr-gnb binary not found at ${GNB_BIN}" >&2
     exit 1

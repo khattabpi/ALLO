@@ -31,6 +31,8 @@ fi
 if [ ! -x "${UE_BIN}" ]; then
     if [ -x "/home/abdulrhamn/core/UERANSIM/build/nr-ue" ]; then
         UE_BIN="/home/abdulrhamn/core/UERANSIM/build/nr-ue"
+    elif [ -x /usr/local/bin/nr-ue ]; then
+        UE_BIN=/usr/local/bin/nr-ue
     else
         echo "[-] Error: nr-ue binary not found at ${UE_BIN}" >&2
         exit 1
