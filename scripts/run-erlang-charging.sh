@@ -56,6 +56,8 @@ start_service() {
 
         echo -e "${CYAN}[*] Starting Erlang/OTP charging daemon on port ${PORT}...${NC}"
         cd "${SERVICE_DIR}"
+        # Balances and transactions survive restarts
+        export CHARGING_LEDGER_FILE="${CHARGING_LEDGER_FILE:-${REPO_ROOT}/data/charging-erlang.ledger}"
         erl -detached -pa _build/default/lib/*/ebin \
             -eval 'application:ensure_all_started(charging_service).'
     else

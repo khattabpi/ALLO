@@ -263,10 +263,9 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
 }
 ```
 
-> **State is in memory.** The supervisor restarts `charging_server` with the seed
-> accounts from `charging_storage.erl`, so this endpoint (or any restart of the
-> service) discards every balance change and transaction recorded since start-up.
-> Use it only in a lab session where losing the ledger is acceptable.
+> **Ledger.** With `CHARGING_LEDGER_FILE` set (the default in `run-erlang-charging.sh`)
+> the restarted worker reloads the ledger from disk. Without it state is in memory
+> and a restart re-seeds every account.
 
 ---
 

@@ -269,9 +269,9 @@ flowchart LR
 
 Tariff selection uses service type, destination classification (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
 
-The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service initializes its own in-process state from configured defaults. Do not assume every endpoint uses the same persistence store.
+The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service keeps its own ledger file, seeded from configured defaults on first start. Do not assume every endpoint uses the same persistence store.
 
-- **Erlang ledger lifetime:** balances and transactions live in the `charging_server` process. Any restart of the service — including `POST /v1/fault/simulate` — re-seeds the accounts from `services/charging-erlang/src/charging_storage.erl` and discards everything recorded since start-up. Malformed requests no longer crash the process: they return `400` (or `500 internal_error`) with the ledger intact.
+- **Erlang ledger lifetime:** `run-erlang-charging.sh` stores balances, reservations and transactions in `data/charging-erlang.ledger` (`CHARGING_LEDGER_FILE`), written before each request is answered, so they survive restarts, crashes and `POST /v1/fault/simulate`. An unreadable ledger stops the service instead of re-seeding it. Without that variable the service is memory-only. Malformed requests return `400` (or `500 internal_error`) with the ledger intact.
 - **Seed data is defined twice:** `charging_storage.erl` (Erlang) and `configs/charging/accounts.yaml` (Python) must be kept in step when accounts, IMSIs, or MSISDNs change.
 - **Request contract:** `POST /v1/charging/events` requires a `session_id`/`call_id` and an explicit `duration`; a replayed Call-ID returns `"status": "EXISTING"` with the original transaction and is not debited again. Top-ups with the same `reference_id` are applied once. See [Erlang charging REST API](docs/charging/erlang-api.md#7-call-charging-events-validation--error-semantics).
 - **Python fallback:** `services/charging-server.py` serves the same routes from SQLite, serializes balance updates with `BEGIN IMMEDIATE` transactions, and reports `"service": "charging-python"` on `/health` so it is never mistaken for the Erlang service.
@@ -649,7 +649,7 @@ Further reading:
   - no CORS headers are sent.
 
   This stops other web sites open in the operator's browser from driving the API. It is not authentication: any local process (or any network client once `GUI_ALLOW_REMOTE=1`) can fetch the token and call the API.
-- The charging API on `:8085` (Erlang service and Python fallback) is unauthenticated. Anyone who can reach it can credit accounts, and on Erlang `POST /v1/fault/simulate` resets the in-memory ledger. Both implementations therefore:
+- The charging API on `:8085` (Erlang service and Python fallback) is unauthenticated. Anyone who can reach it can credit accounts, and `POST /v1/fault/simulate` restarts the Erlang worker. Both implementations therefore:
   - listen on `127.0.0.1` by default; a non-loopback `CHARGING_HOST` is refused unless `CHARGING_ALLOW_REMOTE=1`;
   - answer only allowed `Host` names (`CHARGING_ALLOWED_HOSTS` adds more);
   - reject any request carrying a cross-site `Origin` or `Sec-Fetch-Site`, since the API has no browser clients;

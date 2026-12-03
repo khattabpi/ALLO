@@ -67,3 +67,6 @@ presentation_script/
 
 # Lab backups (contain subscriber keys)
 /backups/
+
+# Erlang charging ledger
+/data/charging-erlang.ledger*

@@ -133,17 +133,30 @@ crash_worker() ->
 %%====================================================================
 
 init(_Opts) ->
-    State = init_seed_state(),
-    logger:info("[charging_server] OTP Charging Server started successfully (PID: ~p)", [self()]),
-    {ok, State}.
+    case load_ledger(init_seed_state()) of
+        {ok, State} ->
+            log_started(),
+            {ok, State};
+        {error, Reason} ->
+            %% Never fall back to seed balances over an unreadable ledger
+            logger:error("[charging_server] Refusing to start: ledger ~s: ~0P", [ledger_file(), Reason, 10]),
+            {stop, {ledger_unreadable, Reason}}
+    end.
 
-%% The whole ledger lives in this process's state. An exception raised while
-%% handling one malformed request must not terminate the process: a supervisor
-%% restart would re-seed every account and silently discard all balances and
-%% transactions. Failed requests are logged and answered with an error instead.
+log_started() ->
+    logger:info("[charging_server] OTP Charging Server started successfully (PID: ~p, ledger: ~s)",
+                [self(), case ledger_file() of false -> "memory only"; F -> F end]).
+
+%% An exception raised while handling one malformed request must not terminate
+%% the process: without a ledger file a restart would re-seed every account.
+%% Failed requests are logged and answered with an error instead. A changed
+%% ledger is written to disk before the caller is answered; if that fails the
+%% change is dropped and the caller gets an error.
 handle_call(Request, From, State) ->
     try
-        dispatch_call(Request, From, State)
+        {reply, Reply, NewState} = dispatch_call(Request, From, State),
+        ok = save_ledger(State, NewState),
+        {reply, Reply, NewState}
     catch
         Class:Reason:Stacktrace ->
             %% Depth-limited so the log line never dumps the whole ledger state.
@@ -217,9 +230,11 @@ dispatch_call(get_metrics, _From, State) ->
     Reply = do_get_metrics(State),
     {reply, {ok, Reply}, State};
 
-dispatch_call(reset_state, _From, _State) ->
-    NewState = init_seed_state(),
-    {reply, ok, NewState};
+dispatch_call(reset_state, _From, State) ->
+    case ledger_file() of
+        false -> {reply, ok, init_seed_state()};
+        _ -> {reply, {error, persistent_ledger}, State}
+    end;
 
 dispatch_call(_Request, _From, State) ->
     {reply, {error, unknown_call}, State}.
@@ -240,6 +255,54 @@ terminate(Reason, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+%%====================================================================
+%% Ledger Persistence (CHARGING_LEDGER_FILE; unset = memory only)
+%%====================================================================
+
+ledger_file() ->
+    case os:getenv("CHARGING_LEDGER_FILE") of
+        "" -> false;
+        Value -> Value
+    end.
+
+load_ledger(Seed) ->
+    case ledger_file() of
+        false -> {ok, Seed};
+        File ->
+            case file:read_file(File) of
+                {error, enoent} -> {ok, Seed};
+                {error, Reason} -> {error, Reason};
+                {ok, Bin} ->
+                    try binary_to_term(Bin) of
+                        {charging_ledger, 1, Crc, Data} when is_binary(Data) ->
+                            Crc = erlang:crc32(Data),
+                            {Accounts, Reservations, Transactions} = binary_to_term(Data),
+                            {ok, Seed#state{accounts = Accounts, reservations = Reservations,
+                                            transactions = Transactions}};
+                        _ -> {error, unknown_format}
+                    catch
+                        _:_ -> {error, corrupt}
+                    end
+            end
+    end.
+
+save_ledger(Old, New) ->
+    Ledger = {New#state.accounts, New#state.reservations, New#state.transactions},
+    Unchanged = Ledger =:= {Old#state.accounts, Old#state.reservations, Old#state.transactions},
+    case ledger_file() of
+        File when File =:= false; Unchanged -> ok;
+        File ->
+            Data = term_to_binary(Ledger),
+            Tmp = File ++ ".tmp",
+            ok = filelib:ensure_dir(File),
+            {ok, Fd} = file:open(Tmp, [write, raw, binary]),
+            ok = file:change_mode(Tmp, 8#600),
+            ok = file:write(Fd, term_to_binary({charging_ledger, 1, erlang:crc32(Data), Data})),
+            ok = file:sync(Fd),
+            ok = file:close(Fd),
+            file:rename(Tmp, File)
+    end.
 
 %%====================================================================
 %% Internal Business Logic Handlers
@@ -1013,8 +1076,10 @@ round4(Float) ->
     round(Float * 10000.0) / 10000.0.
 
 generate_id(Prefix) ->
+    %% The start time keeps IDs unique across restarts of a persistent ledger
+    Boot = integer_to_binary(erlang:system_info(start_time) + erlang:time_offset(), 36),
     Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<Prefix/binary, Unique/binary>>.
+    <<Prefix/binary, Boot/binary, "-", Unique/binary>>.
 
 current_iso8601() ->
     {{Y, M, D}, {H, MM, S}} = calendar:universal_time(),

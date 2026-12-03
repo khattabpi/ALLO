@@ -462,5 +462,5 @@ bash scripts/backup-lab.sh restore-mongo backups/<timestamp> --yes
 Run it as a user whose `kubectl` reaches the cluster. MongoDB and the CDR database
 have no persistent volume, so back up before restarting or re-applying those pods.
 Restoring MongoDB only inserts missing documents. CDR and charging databases are
-saved and verified, but putting them back is a manual step. The Erlang ledger is in
-memory only and cannot be backed up.
+saved and verified, but putting them back is a manual step. The Erlang ledger file
+is copied too; restore it with the service stopped.

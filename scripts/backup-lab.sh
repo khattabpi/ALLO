@@ -8,7 +8,7 @@
 #                                          existing documents are never changed
 #
 # Backups contain subscriber keys: they are created mode 0700 under backups/
-# (git-ignored). Not covered: the Erlang ledger, which exists only in memory.
+# (git-ignored).
 set -euo pipefail
 umask 077
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,8 +39,10 @@ case "$CMD" in
     kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c "$sqlite_copy" /etc/kamailio/db/kamailio.sqlite > "$DIR/kamailio.sqlite" || die "CDR backup failed"
     charging="${CHARGING_DB_PATH:-${REPO_ROOT}/data/charging.sqlite}"
     if [ -f "$charging" ]; then python3 -c "$sqlite_copy" "$charging" > "$DIR/charging.sqlite"; fi
+    ledger="${CHARGING_LEDGER_FILE:-${REPO_ROOT}/data/charging-erlang.ledger}"
+    if [ -f "$ledger" ]; then cp "$ledger" "$DIR/charging-erlang.ledger"; fi
     [ -s "$DIR/open5gs.archive.gz" ] && [ -s "$DIR/kamailio.sqlite" ] || die "empty backup file"
-    (cd "$DIR" && sha256sum -- *.gz *.sqlite > SHA256SUMS)
+    (cd "$DIR" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + > SHA256SUMS)
     verify "$DIR"
     ;;
   verify)
