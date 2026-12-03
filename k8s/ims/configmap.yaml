@@ -532,6 +532,11 @@ data:
         sl_send_reply("404", "Not Found");
     }
 
+    # Charging starts when the call is answered, not when it starts ringing
+    event_route[dialog:start] {
+        $dlg_var(start_ts) = $TS;
+    }
+
     # Deliver through the P-CSCF only: it refuses requests it did not admit, so a
     # request sent straight to the S-CSCF or I-CSCF never reaches a subscriber.
     route[VIA_PCSCF] {

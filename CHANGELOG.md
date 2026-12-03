@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Charging API (Erlang and Python fallback): listens on `127.0.0.1` by default instead of all interfaces; a non-loopback `CHARGING_HOST` requires `CHARGING_ALLOW_REMOTE=1`. Cross-site browser requests (`Origin`, `Sec-Fetch-Site`), unknown `Host` headers and non-JSON bodies are rejected, so a web page can no longer credit accounts or call `/v1/fault/simulate`. The Python fallback no longer sends `Access-Control-Allow-Origin: *`.
 
 ### Fixed
+- Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
 - Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.
 - Erlang charging: a non-numeric `actual_charge` was treated as 0 (full refund); a missing `duration` was charged as 10 s; negative durations were billed. All are rejected now.
 - Python charging: concurrent requests lost balance updates and charged one usage event several times. Balance mutations run in `BEGIN IMMEDIATE` transactions.

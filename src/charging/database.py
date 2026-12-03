@@ -170,6 +170,18 @@ class Database:
             );
             """)
 
+            # 7. Data usage already billed per UE interface counter
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS data_usage_counters (
+                imsi TEXT NOT NULL,
+                dnn TEXT NOT NULL,
+                billed_total INTEGER NOT NULL DEFAULT 0,
+                seq INTEGER NOT NULL DEFAULT 0,
+                pending_total INTEGER,
+                PRIMARY KEY (imsi, dnn)
+            );
+            """)
+
             # Indices for rapid querying
             cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_imsi ON charging_accounts(imsi);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_accounts_sip ON charging_accounts(sip_uri);")
