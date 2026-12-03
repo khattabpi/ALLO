@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- S-CSCF: SIP header values are escaped for SQLite (doubled quotes) in the CDR `INSERT`; a crafted Call-ID or From-tag could forge CDRs or copy a subscriber's SIP password into one. CDR text is also no longer pasted into Python source run as root (`collect-charging-records.sh`), into GUI HTML, or unescaped into exporter labels.
 - Prometheus no longer runs with `--web.enable-lifecycle` (unauthenticated `/-/quit` and `/-/reload`); restart the deployment after changing its configuration.
 - Control Center: call and KPI actions no longer build root shell commands from request fields (unauthenticated command injection) and no longer embed a sudo password. Commands run as fixed argument vectors via `sudo -n`, a sudoers rule, or `ALLO_SUDO_PASSWORD`.
 - Control Center listens on `127.0.0.1` by default (`GUI_HOST` overrides) and no longer sends wildcard CORS headers.

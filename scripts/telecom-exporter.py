@@ -137,6 +137,8 @@ def query_kamailio_scscf():
     if len(lines) >= 4:
         # Last calls: [(caller, callee, duration, call_type), ...]
         for clr, cle, dur, ctype in re.findall(r"\('([^']+)',\s*'([^']+)',\s*(\d+),\s*'([^']+)'\)", lines[3]):
+            # SIP URIs are untrusted: keep them valid inside a label value
+            clr, cle = (re.sub(r'[\\"\n]', "_", v) for v in (clr, cle))
             last_calls.append({"caller": clr, "callee": cle, "duration": int(dur), "call_type": "roaming" if "ue3" in cle else "domestic"})
 
     return {

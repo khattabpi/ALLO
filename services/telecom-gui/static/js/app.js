@@ -745,21 +745,21 @@ const app = {
             ${c.is_roaming ? 'Roaming' : 'Domestic'}
           </span>
         </td>
-        <td><strong class="text-blue">${c.caller}</strong></td>
-        <td><strong class="text-red">${c.callee}</strong></td>
+        <td><strong class="text-blue">${this.escapeHtml(c.caller)}</strong></td>
+        <td><strong class="text-red">${this.escapeHtml(c.callee)}</strong></td>
         <td>${c.duration_seconds}s</td>
-        <td><span class="badge badge-success">${c.sip_code} ${c.sip_reason}</span></td>
+        <td><span class="badge badge-success">${this.escapeHtml(c.sip_code)} ${this.escapeHtml(c.sip_reason)}</span></td>
         <td><code>${this.escapeHtml(c.call_type || "—")}</code></td>
         <td><strong class="text-red">${c.charging?.status === "CHARGED" && c.charging.transaction_id && c.charging.transaction_id !== "N/A" ? `${this.formatNumber(c.charging.charged_amount, 4)} ${this.escapeHtml(c.charging.currency || "LAB")}` : "Unmatched"}</strong></td>
         <td><code>${c.charging?.status === "CHARGED" && c.charging.transaction_id && c.charging.transaction_id !== "N/A" ? this.escapeHtml(c.charging.transaction_id) : "—"}</code></td>
-        <td style="font-size: 0.75rem; color: var(--text-muted);">${c.start_time || 'N/A'}</td>
+        <td style="font-size: 0.75rem; color: var(--text-muted);">${this.escapeHtml(c.start_time || 'N/A')}</td>
       </tr>
     `).join("");
 
     const latestCdrEl = document.getElementById("latest-cdr-json");
     if (latestCdrEl && calls.length > 0) {
       const latest = calls[0];
-      latestCdrEl.innerHTML = `{\n  <span class="json-key">"cdr_id"</span>: <span class="json-num">${latest.id}</span>,\n  <span class="json-key">"caller"</span>: <span class="json-str">"${latest.caller}"</span>,\n  <span class="json-key">"callee"</span>: <span class="json-str">"${latest.callee}"</span>,\n  <span class="json-key">"service"</span>: <span class="json-str">"VoNR / IMS"</span>,\n  <span class="json-key">"duration_sec"</span>: <span class="json-num">${latest.duration_seconds ?? "null"}</span>,\n  <span class="json-key">"rated_charge"</span>: <span class="json-num">${latest.charging?.status === "CHARGED" && latest.charging.transaction_id && latest.charging.transaction_id !== "N/A" ? this.formatNumber(latest.charging.charged_amount, 4) : "null"}</span>,\n  <span class="json-key">"currency"</span>: <span class="json-str">"LAB"</span>,\n  <span class="json-key">"status"</span>: <span class="json-str">"SIP ${latest.sip_code} ${latest.sip_reason}"</span>\n}`;
+      latestCdrEl.innerHTML = `{\n  <span class="json-key">"cdr_id"</span>: <span class="json-num">${latest.id}</span>,\n  <span class="json-key">"caller"</span>: <span class="json-str">"${this.escapeHtml(latest.caller)}"</span>,\n  <span class="json-key">"callee"</span>: <span class="json-str">"${this.escapeHtml(latest.callee)}"</span>,\n  <span class="json-key">"service"</span>: <span class="json-str">"VoNR / IMS"</span>,\n  <span class="json-key">"duration_sec"</span>: <span class="json-num">${latest.duration_seconds ?? "null"}</span>,\n  <span class="json-key">"rated_charge"</span>: <span class="json-num">${latest.charging?.status === "CHARGED" && latest.charging.transaction_id && latest.charging.transaction_id !== "N/A" ? this.formatNumber(latest.charging.charged_amount, 4) : "null"}</span>,\n  <span class="json-key">"currency"</span>: <span class="json-str">"LAB"</span>,\n  <span class="json-key">"status"</span>: <span class="json-str">"SIP ${this.escapeHtml(latest.sip_code)} ${this.escapeHtml(latest.sip_reason)}"</span>\n}`;
     }
   },
 
@@ -800,15 +800,15 @@ const app = {
 
       return `
         <tr>
-          <td><code>${tx.transaction_id}</code></td>
-          <td><strong>${tx.account_id}</strong></td>
-          <td><span class="badge ${badgeClass}">${tx.transaction_type}</span></td>
+          <td><code>${this.escapeHtml(tx.transaction_id)}</code></td>
+          <td><strong>${this.escapeHtml(tx.account_id)}</strong></td>
+          <td><span class="badge ${badgeClass}">${this.escapeHtml(tx.transaction_type)}</span></td>
           <td><strong class="${amtColor}">${amtSign}${tx.amount.toFixed(4)} LAB</strong></td>
           <td>${(tx.balance_before || 0).toFixed(4)} LAB</td>
           <td><strong>${(tx.balance_after || 0).toFixed(4)} LAB</strong></td>
-          <td><code style="font-size: 0.72rem;">${tx.reference_id || 'N/A'}</code></td>
-          <td style="font-size: 0.75rem; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${tx.description}">
-            ${tx.description}
+          <td><code style="font-size: 0.72rem;">${this.escapeHtml(tx.reference_id || 'N/A')}</code></td>
+          <td style="font-size: 0.75rem; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.escapeHtml(tx.description)}">
+            ${this.escapeHtml(tx.description)}
           </td>
           <td style="font-size: 0.72rem; color: var(--text-muted);">${tx.created_at}</td>
         </tr>
@@ -1329,8 +1329,9 @@ const app = {
   _highlightMatch(text, query) {
     if (!text) return "";
     const idx = text.toLowerCase().indexOf(query.toLowerCase());
-    if (idx === -1) return text;
-    return text.substring(0, idx) + "<mark>" + text.substring(idx, idx + query.length) + "</mark>" + text.substring(idx + query.length);
+    const esc = v => this.escapeHtml(v);
+    if (idx === -1) return esc(text);
+    return esc(text.substring(0, idx)) + "<mark>" + esc(text.substring(idx, idx + query.length)) + "</mark>" + esc(text.substring(idx + query.length));
   },
 
   _renderSearchDropdown(results, query, dropdown) {
@@ -1342,7 +1343,7 @@ const app = {
             <line x1="8" y1="8" x2="14" y2="14" stroke-opacity="0.5"></line>
             <line x1="14" y1="8" x2="8" y2="14" stroke-opacity="0.5"></line>
           </svg>
-          No results found for "<strong>${query}</strong>"
+          No results found for "<strong>${this.escapeHtml(query)}</strong>"
         </div>`;
       dropdown.classList.add("active");
       return;
@@ -1364,9 +1365,9 @@ const app = {
             <div class="search-result-icon">${item.icon}</div>
             <div class="search-result-text">
               <div class="search-result-title">${this._highlightMatch(item.title, query)}</div>
-              <div class="search-result-sub">${item.sub}</div>
+              <div class="search-result-sub">${this.escapeHtml(item.sub)}</div>
             </div>
-            <span class="search-result-badge">${item.badge}</span>
+            <span class="search-result-badge">${this.escapeHtml(item.badge)}</span>
           </div>`;
       });
       if (items.length > 5) {

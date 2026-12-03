@@ -376,7 +376,9 @@ data:
             if (is_method("BYE")) {
                 setflag(1);
                 $var(duration) = $TS - $dlg_var(start_ts);
-                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) VALUES ('$dlg_var(callid)', '$dlg_var(caller)', '$dlg_var(callee)', '$dlg_var(from_tag)', '$tt', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP')", "ra");
+                # SIP header values are untrusted. SQLite escapes a quote by doubling it;
+                # {sql.val} and {s.escape.common} use backslashes and are NOT safe here.
+                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) VALUES ('$(dlg_var(callid){re.subst,/'/''/g})', '$(dlg_var(caller){re.subst,/'/''/g})', '$(dlg_var(callee){re.subst,/'/''/g})', '$(dlg_var(from_tag){re.subst,/'/''/g})', '$(tt{re.subst,/'/''/g})', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP')", "ra");
                 sql_result_free("ra");
                 xlog("L_INFO", "S-CSCF: Recorded CDR into SQLite for call $dlg_var(callid) (Duration: $var(duration)s)\n");
             }

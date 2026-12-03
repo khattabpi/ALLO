@@ -106,11 +106,10 @@ UE_USAGE_JSON=$(fetch_ue_usage)
 UPF_USAGE_JSON=$(fetch_upf_usage)
 
 if [ "${FORMAT}" = "--json" ] || [ "${FORMAT}" = "json" ]; then
-    python3 -c "
+    # CDR text comes from SIP headers: pass it as data on stdin, never as source code
+    printf '[%s,%s,%s]' "${CDRS_JSON}" "${UE_USAGE_JSON}" "${UPF_USAGE_JSON}" | python3 -c "
 import json, sys
-cdrs = json.loads('''${CDRS_JSON}''')
-ue_usage = json.loads('''${UE_USAGE_JSON}''')
-upf_usage = json.loads('''${UPF_USAGE_JSON}''')
+cdrs, ue_usage, upf_usage = json.load(sys.stdin)
 print(json.dumps({'cdrs': cdrs, 'ue_usage': ue_usage, 'upf_usage': upf_usage}, indent=2))
 "
     exit 0
@@ -126,9 +125,9 @@ echo "--------------------------------------------------------------------------
 printf "%-4s %-25s %-18s %-18s %-19s %-8s %-6s\n" "ID" "Call-ID" "Caller" "Callee" "Start Time" "Duration" "Status"
 echo "-----------------------------------------------------------------------------------------------"
 
-python3 -c "
-import json
-cdrs = json.loads('''${CDRS_JSON}''')
+printf '%s' "${CDRS_JSON}" | python3 -c "
+import json, sys
+cdrs = json.load(sys.stdin)
 if not cdrs:
     print('  (No Call Detail Records logged yet)')
 else:
@@ -147,9 +146,9 @@ echo "--------------------------------------------------------------------------
 printf "%-22s %-16s %-10s %-15s %-12s %-12s\n" "SUPI" "Serving PLMN" "DNN" "Allocated IP" "UL (Bytes/Pk)" "DL (Bytes/Pk)"
 echo "-----------------------------------------------------------------------------------------------"
 
-python3 -c "
-import json
-usage = json.loads('''${UE_USAGE_JSON}''')
+printf '%s' "${UE_USAGE_JSON}" | python3 -c "
+import json, sys
+usage = json.load(sys.stdin)
 for u in usage:
     ul_str = f\"{u['ul_bytes']} B ({u['ul_pkts']}p)\"
     dl_str = f\"{u['dl_bytes']} B ({u['dl_pkts']}p)\"
@@ -160,9 +159,9 @@ echo ""
 echo -e "${BOLD}3. UPF AGGREGATE USER-PLANE THROUGHPUT (Device: ogstun)${NC}"
 echo "-----------------------------------------------------------------------------------------------"
 
-python3 -c "
-import json
-upf = json.loads('''${UPF_USAGE_JSON}''')
+printf '%s' "${UPF_USAGE_JSON}" | python3 -c "
+import json, sys
+upf = json.load(sys.stdin)
 print(f\"  Interface: {upf['interface']} | Total RX (GTP-U Decapsulated): {upf['rx_bytes']:,} bytes ({upf['rx_pkts']} packets)\")
 print(f\"  Interface: {upf['interface']} | Total TX (GTP-U Encapsulated):   {upf['tx_bytes']:,} bytes ({upf['tx_pkts']} packets)\")
 "
