@@ -657,5 +657,5 @@ Further reading:
   - send no CORS headers.
 
   Local processes can still use the API without credentials.
-- The S-CSCF escapes SIP header values in its CDR `INSERT`, so hostile text is stored literally. Treat CDR contents as untrusted input in anything that reads them. Caller identity is not yet verified: a UE can still place a call using another UE's From address.
+- The S-CSCF escapes SIP header values in its CDR `INSERT`, so hostile text is stored literally. Treat CDR contents as untrusted input in anything that reads them. The P-CSCF accepts requests only under the identity that registered from that UE address, and the S-CSCF delivers every call through the P-CSCF, so requests sent around it are refused. After a P-CSCF restart, UEs must register again.
 - Keep management ports on a trusted lab network. Review and replace demo credentials and access settings before exposing any service beyond that environment.

@@ -26,6 +26,14 @@ class CdrInjectionTests(unittest.TestCase):
             self.assertNotIn("'$" + var + "'", sql)
         self.assertNotIn("{sql.val}", sql)  # backslash escaping is not safe in SQLite
 
+    def test_caller_identity_is_asserted_and_pcscf_cannot_be_bypassed(self):
+        data = yaml.safe_load(read("k8s", "ims", "configmap.yaml"))["data"]
+        pcscf, scscf = data["pcscf.cfg"], data["scscf.cfg"]
+        self.assertLess(pcscf.index("route(ASSERT_IDENTITY);"), pcscf.index("if (has_totag()) {"))
+        self.assertIn("$sht(regs=>$si) != $fu", pcscf)
+        self.assertEqual(2, scscf.count("route(VIA_PCSCF);"))
+        self.assertIn('$du = "sip:10.46.0.1:5060";', scscf)
+
     def test_collector_never_embeds_data_in_python_source(self):
         self.assertNotIn("'''${", read("scripts", "collect-charging-records.sh"))
 
