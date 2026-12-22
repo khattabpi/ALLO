@@ -51,6 +51,8 @@ def call_report(results):
         for m in call["media"]:
             lines.append((m["ok"], f"[IMS-RTP] {m['direction']}: {m['received']}/{m['sent']} packets received "
                                    f"({m['received_pct']}%, minimum {MIN_RECEIVED_PCT}%)"))
+        billed = bool(call.get("charging_ok"))
+        lines.append((billed, f"[IMS-CHG] {name}: charging events " + ("accepted for both legs" if billed else "failed")))
     return lines
 
 

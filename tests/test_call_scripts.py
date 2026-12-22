@@ -46,6 +46,8 @@ class CallScriptTests(unittest.TestCase):
             "one-way audio": start(CALL.format("1 2"), LOSS_TO_CALLER=100),
             "one packet lost": start(CALL.format("1 2"), LOSS_TO_CALLER=4),
             "rejected call": start(CALL.format("1 2"), REJECT_INVITES=1),
+            "lost bye reply": start(CALL.format("1 2"), DROP_BYE_REPLY=1),
+            "no charging": start(CALL.format("1 2"), NO_CHARGING=1),
             "good kpis": start(KPIS.format("all")),
             "bad kpis": start(KPIS.format("domestic"), REJECT_INVITES=1, LOSS_TO_CALLEE=20),
             "no audio": start(KPIS.format("domestic"), LOSS_TO_CALLEE=100, LOSS_TO_CALLER=100),
@@ -89,6 +91,19 @@ class CallScriptTests(unittest.TestCase):
         self.assertEqual(1, rc, log)
         self.assertIn("486 Busy Here", checks)
         self.assertNotIn("Rated Charge", log)
+
+    def test_answered_call_is_billed_even_if_its_release_failed(self):
+        rc, checks, log = self.runs["lost bye reply"]
+        self.assertEqual(1, rc, log)
+        self.assertIn("FAIL\t[IMS-CALL] ue1 -> ue2: caller: timed out", checks)
+        self.assertEqual(1, log.count("originating leg (acc-ue1)"), log)
+
+    def test_unbilled_call_is_not_a_success(self):
+        rc, checks, log = self.runs["no charging"]
+        self.assertEqual(1, rc, log)
+        self.assertIn("PASS\t[IMS-RTP] ue1 -> ue2: 25/25", checks)
+        self.assertIn("FAIL\t[IMS-CHG] ue1 -> ue2", checks)
+        self.assertNotIn("PASSED", log)
 
     def test_good_kpis_exit_zero(self):
         rc, out, log = self.runs["good kpis"]

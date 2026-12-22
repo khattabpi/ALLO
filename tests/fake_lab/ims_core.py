@@ -4,6 +4,7 @@ It stands in for the P-CSCF, S-CSCF and RTPEngine: it challenges REGISTER, forwa
 between two UEs, and relays their RTP. Faults are chosen with environment variables:
   LOSS_TO_CALLEE, LOSS_TO_CALLER  percent of RTP packets to drop in that direction
   REJECT_INVITES                  answer the first N INVITEs with 486 Busy Here
+  DROP_BYE_REPLY                  1: lose the answer to every BYE
 """
 import os
 import re
@@ -70,6 +71,8 @@ while True:
             party = {"caller": addr, "callee": contacts[re.search(r"INVITE sip:(\w+)@", text).group(1)]}
             seen = {"callee": 0, "caller": 0}
             sip.sendto(rewrite_sdp(text, 20002, "caller").encode("latin1"), party["callee"])
+        elif method == "SIP/2.0" and re.search(r"CSeq: \d+ BYE", text) and os.environ.get("DROP_BYE_REPLY"):
+            continue
         elif method == "SIP/2.0":
             sip.sendto(rewrite_sdp(text, 20000, "callee").encode("latin1"), party["caller"])
         else:

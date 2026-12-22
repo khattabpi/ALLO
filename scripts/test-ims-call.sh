@@ -354,6 +354,7 @@ sip_port = int(sys.argv[6])
 rtp_port = int(sys.argv[7])
 num_packets = int(sys.argv[8])
 max_duration = float(sys.argv[9])
+billable = {}  # set once an answered call is over; it is billed even if its release fails
 
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -486,6 +487,7 @@ try:
             break
 
     actual_duration = max(round(time.time() - start_rtp, 2), 0.5)
+    billable = {'duration': actual_duration, 'call_id': f'call-run-{call_seq}@{caller_ip}'}
     is_running[0] = False
     rx_thread.join(timeout=3.0)
 
@@ -506,11 +508,10 @@ try:
     s.settimeout(6.0)
     bye_resp, addr = s.recvfrom(4096)
     with open('/tmp/caller_res.json', 'w') as f:
-        json.dump({'sent': i, 'received': rcv_count[0], 'duration': actual_duration,
-                   'call_id': f'call-run-{call_seq}@{caller_ip}'}, f)
+        json.dump({'sent': i, 'received': rcv_count[0], **billable}, f)
 except Exception as e:
     with open('/tmp/caller_res.json', 'w') as f:
-        json.dump({'error': str(e) or type(e).__name__}, f)
+        json.dump({'error': str(e) or type(e).__name__, **billable}, f)
     sys.exit(1)
 """
 
@@ -555,11 +556,13 @@ except Exception as e:
             json.dump({"active": False, "state": "IDLE"}, f)
     except: pass
 
-    result = {"caller": caller_key, "callee": callee_key, "error": None, "media": []}
+    result = {"caller": caller_key, "callee": callee_key, "error": None, "media": [], "charging_ok": None}
     errors = [f"{side} {r['error']}" for side, r in (("caller:", caller_res), ("callee:", callee_res)) if "error" in r]
     if errors:
         result["error"] = "; ".join(errors)
         print(f"  {RED}[✗] Call failed: {result['error']}{NC}")
+        if "duration" in caller_res:
+            result["charging_ok"] = process_charging_event(caller_key, callee_key, caller_res["call_id"], caller_res["duration"])
         return result
 
     result.update(call_id=caller_res["call_id"], duration=caller_res["duration"], media=[
@@ -574,11 +577,11 @@ except Exception as e:
 
     # The S-CSCF writes the CDR; this reports the same call to the charging service. An answered
     # call is billable even when its audio was poor.
-    process_charging_event(caller_key, callee_key, result["call_id"], duration=result["duration"])
+    result["charging_ok"] = process_charging_event(caller_key, callee_key, result["call_id"], result["duration"])
     return result
 
 def process_charging_event(caller_key, callee_key, call_id, duration):
-    """Sends one charging event per leg; the engine decides who pays and how much."""
+    """Sends one charging event per leg; the engine decides who pays and how much. False if one failed."""
     all_ok = True
     for payload in charge_requests(caller_key, callee_key, call_id, duration):
         leg = payload["leg"]
@@ -596,7 +599,7 @@ def process_charging_event(caller_key, callee_key, call_id, duration):
             all_ok = False
             continue
         except Exception as e:
-            print(f"  {YELLOW}[!] Charging service offline on :8085 ({e}){NC}")
+            print(f"  {RED}[✗] Charging service offline on :8085, the call is not billed ({e}){NC}")
             return False
         account = data.get("account_id", "N/A")
         if data.get("status") == "NOT_CHARGED":
@@ -698,7 +701,7 @@ for c1, c2, desc, dur in call_scenarios:
     print(f"\n{YELLOW}▶ Scenario: {desc}{NC}")
     call = run_call(c1, c2, duration_secs=dur)
     results["calls"].append(call)
-    if call["error"] or not all(m["ok"] for m in call["media"]):
+    if call["error"] or not call["charging_ok"] or not all(m["ok"] for m in call["media"]):
         success = False
 save_results()
 
