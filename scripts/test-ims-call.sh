@@ -37,8 +37,10 @@ if ! ip netns list 2>/dev/null | grep -q "ueransim-602030000000001-ims-psi2" || 
 fi
 
 # Run python engine
-python3 - "$@" << 'EOF'
+ALLO_SCRIPT_DIR="${SCRIPT_DIR}" python3 - "$@" << 'EOF'
 import socket, re, hashlib, time, threading, sys, os, subprocess, json, urllib.request, urllib.error
+sys.path.insert(0, os.environ["ALLO_SCRIPT_DIR"])
+from ims_checks import charge_requests
 
 PCSCF_IP = "10.46.0.1"
 SIP_PORT = 5060
@@ -545,94 +547,41 @@ except Exception as e:
         return False
     print(f"  {GREEN}[✓] Call dialog & Bidirectional RTP stream PASSED (Duration: {actual_dur}s, 0% loss){NC}")
 
-    # Record Kamailio SQLite CDR for persistence
-    record_sqlite_cdr(caller_key, callee_key, call_id, actual_dur)
-
-    # Invoke Erlang/OTP Telecom Charging Integration
+    # The S-CSCF writes the CDR; this reports the same call to the charging service
     process_charging_event(caller_key, callee_key, call_id, duration=actual_dur)
     return True
 
-def record_sqlite_cdr(caller_key, callee_key, call_id, duration):
-    try:
-        import sqlite3
-        db_path = "/etc/kamailio/db/kamailio.sqlite"
-        if os.path.exists(db_path):
-            con = sqlite3.connect(db_path)
-            cur = con.cursor()
-            now = int(time.time())
-            start_t = now - int(duration)
-            end_t = now
-            call_type = "Vo5G-Roaming" if (caller_key == "ue3" or callee_key == "ue3") else "Vo5G-SIP"
-            cur.execute(
-                "INSERT INTO cdrs (callid, caller, callee, start_time, end_time, duration, sip_code, sip_reason, call_type) VALUES (?, ?, ?, ?, ?, ?, 200, 'OK', ?)",
-                (call_id, f"sip:{caller_key}@ims.lab", f"sip:{callee_key}@ims.lab", start_t, end_t, int(duration), call_type)
-            )
-            con.commit()
-            con.close()
-    except Exception as e:
-        pass
-
-def process_charging_event(caller_key, callee_key, call_id, duration=10.0):
-    # Determine target charging account and roaming context
-    if caller_key == "ue3" or callee_key == "ue3":
-        acc_id = "acc-ue3"
-        dest = "roaming_vplmn"
-        role_label = "UE3 Roaming (Bosnia 218/90, HPLMN 602/03)"
-    elif caller_key == "ue1":
-        acc_id = "acc-ue1"
-        dest = "domestic"
-        role_label = "UE1 Domestic (Egypt 602/03)"
-    elif caller_key == "ue2":
-        acc_id = "acc-ue2"
-        dest = "domestic"
-        role_label = "UE2 Domestic (Egypt 602/04)"
-    else:
-        acc_id = f"acc-{caller_key}"
-        dest = "domestic"
-        role_label = f"{caller_key.upper()} Domestic"
-
-    payload = {
-        "call_id": call_id,
-        "session_id": call_id,
-        "caller": f"sip:{caller_key}@ims.lab",
-        "callee": f"sip:{callee_key}@ims.lab",
-        "account_id": acc_id,
-        "service_type": "voice",
-        "duration": max(duration, 1.0),
-        "destination": dest
-    }
-
-    import urllib.request, urllib.error
-    url = "http://127.0.0.1:8085/v1/charging/events"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            status = data.get("status")
-            tx_id = data.get("transaction_id", "N/A")
-            charge = data.get("total_charge", 0.0)
-            avail = data.get("available_balance", 0.0)
-            cons = data.get("consumed_balance", 0.0)
-            tariff = data.get("tariff_id", "N/A")
-            expl = data.get("explanation", "")
-            print(f"  {GREEN}[✓] Erlang/OTP Charging Engine ({acc_id} - {role_label}):{NC}")
-            print(f"      Status: {status} | Rated Charge: {charge:.4f} LAB ({tariff})")
-            print(f"      Balance Available: {avail:.4f} LAB | Consumed: {cons:.4f} LAB | Tx: {tx_id}")
-            if expl:
-                print(f"      Rating Breakdown: {expl}")
-            return True
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        print(f"  {RED}[✗] Erlang Charging HTTP {e.code}: {err_body}{NC}")
-        return False
-    except Exception as e:
-        print(f"  {YELLOW}[!] Erlang Charging Service offline on :8085 ({e}){NC}")
-        return False
+def process_charging_event(caller_key, callee_key, call_id, duration):
+    """Sends one charging event per leg; the engine decides who pays and how much."""
+    all_ok = True
+    for payload in charge_requests(caller_key, callee_key, call_id, duration):
+        leg = payload["leg"]
+        req = urllib.request.Request(
+            "http://127.0.0.1:8085/v1/charging/events",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            print(f"  {RED}[✗] Charging ({leg} leg) HTTP {e.code}: {e.read().decode('utf-8')}{NC}")
+            all_ok = False
+            continue
+        except Exception as e:
+            print(f"  {YELLOW}[!] Charging service offline on :8085 ({e}){NC}")
+            return False
+        account = data.get("account_id", "N/A")
+        if data.get("status") == "NOT_CHARGED":
+            print(f"  {GREEN}[✓] Charging, {leg} leg ({account}): {data.get('explanation', 'Not charged')}{NC}")
+            continue
+        print(f"  {GREEN}[✓] Charging, {leg} leg ({account}):{NC}")
+        print(f"      Status: {data.get('status')} | Rated Charge: {data.get('total_charge', 0.0):.4f} LAB ({data.get('tariff_id', 'N/A')})")
+        print(f"      Balance Available: {data.get('available_balance', 0.0):.4f} LAB | Consumed: {data.get('consumed_balance', 0.0):.4f} LAB | Tx: {data.get('transaction_id', 'N/A')}")
+        if data.get("explanation"):
+            print(f"      Rating Breakdown: {data['explanation']}")
+    return all_ok
 
 # Parse CLI arguments
 args = [arg.strip().lower() for arg in sys.argv[1:] if arg.strip()]
