@@ -48,7 +48,7 @@ This directory contains the Kubernetes manifests and configurations to deploy a 
     │                                                                         │
     │  ┌───────────────────────────────────────────────────────────────────┐  │
     │  │ RTPEngine (Media Relay Daemon) — rtpengine                        │  │
-    │  │ • Control: 10.46.0.1:22222 (UDP NG protocol, hostNetwork: true)   │  │
+    │  │ • Control: 127.0.0.1:22222 (UDP NG protocol, node loopback only)  │  │
     │  │ • Media Relay Port Range: UDP 20000-20100                         │  │
     │  └───────────────────────────────────────────────────────────────────┘  │
     └─────────────────────────────────────────────────────────────────────────┘
@@ -62,7 +62,8 @@ This directory contains the Kubernetes manifests and configurations to deploy a 
 | :--- | :--- | :--- |
 | `namespace.yaml` | `Namespace` | Creates isolated `ims` namespace |
 | `configmap.yaml` | `ConfigMap` | Kamailio configuration files (`pcscf.cfg`, `icscf.cfg`, `scscf.cfg`) and SQLite DB init |
-| `rtpengine.yaml` | `Deployment`, `Service` | Media proxy for SDP rewriting and bidirectional RTP relay (`hostNetwork: true`) |
+| `Dockerfile` | Image | `ims-node`, used by all IMS pods and the telecom exporter |
+| `rtpengine.yaml` | `Deployment` | Media proxy for SDP rewriting and bidirectional RTP relay (`hostNetwork: true`) |
 | `scscf.yaml` | `Deployment`, `Service` | Serving-CSCF with SQLite subscriber backend (Digest MD5) |
 | `icscf.yaml` | `Deployment`, `Service` | Interrogating-CSCF for domain routing |
 | `pcscf.yaml` | `Deployment`, `Service` | Proxy-CSCF binding to hostNetwork `10.46.0.1:5060` |
@@ -82,7 +83,11 @@ This directory contains the Kubernetes manifests and configurations to deploy a 
 
 ### 1. Deploy the IMS Stack
 ```bash
-kubectl apply -f k8s/ims/
+# The image, once:
+sudo podman build -t ims-node:latest k8s/ims
+# The IMS is deployed with the rest of the lab. Do not apply the manifests by hand:
+# start-lab.sh fills in the config hash that restarts pods after a change.
+bash scripts/start-lab.sh
 ```
 
 ### 2. Check Status of IMS Pods

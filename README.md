@@ -441,15 +441,7 @@ cd ..
 The Kubernetes manifests reference `ims-node:latest` for Kamailio, RTPEngine, and the telecom exporter. Build it in the rootful Podman image store used by the kind setup:
 
 ~~~bash
-sudo podman build -t ims-node:latest -f - . <<'EOF'
-FROM debian:12-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    kamailio kamailio-sqlite-modules kamailio-extra-modules \
-    kamailio-utils-modules kamailio-presence-modules \
-    rtpengine python3 bash iproute2 iptables procps ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-EOF
+sudo podman build -t ims-node:latest k8s/ims
 ~~~
 
 The bootstrap script attempts to preload locally available images into kind. Open5GS is referenced by the manifests as `gradiant/open5gs:2.8.0`; MongoDB is `mongo:8.0`.

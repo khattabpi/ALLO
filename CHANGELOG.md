@@ -32,11 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Charging: reserve + event + consume billed one session twice; the Python reconciliation did not notice. An unknown caller's call was charged to the recipient. `consume`/`refund` accepted another account. Inactive accounts were charged. Reservations never expired. A numeric top-up `reference_id` was credited on every retry (Erlang). Zero-second calls cost 0.07 (Erlang).
 - Charging: the Python API rejected every data event, and UE3 had no tariff for the IMS bearer (`tariff-premium-roaming-data-ims`, zero-rated like the others).
 - S-CSCF: a changed SIP password was reset to the default at every restart. A repeated BYE wrote a second CDR, and a BYE of an unknown dialog (after an S-CSCF restart) wrote one with a duration counted from 1970.
+- Control Center: hanging up always reported success; it now reports the result of the call script. The Type column of the revenue table was empty, the search used field names that the API does not return, a call showed only the caller's charge, and a JSON body that is not an object closed the connection or started a default call (now `400`).
+- `run-ue.sh` replaced the DNS settings of every network namespace on the host, and both run scripts looked for UERANSIM in another person's home directory.
 - Pods kept running with their old configuration after a ConfigMap change; `start-lab.sh` now restarts those that use it.
 - The Call-IDs of the call scripts repeated (after 28 hours, or 100 seconds in `measure-kpis.sh`), and a call with a known Call-ID is not billed again.
 - `test-ims-call.sh` and `measure-kpis.sh` could decide that running UEs were missing (`grep -q` with `pipefail`) and restart all of them.
 - Exporter: calls to UE1 were missing from the call and revenue totals, and UE3 calls were priced with the standard roaming rate.
 - Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
+- Erlang charging: the HTTP listener stayed open when the service stopped, and a restart could fail because its own port was still in use.
 - Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.
 - Erlang charging: a non-numeric `actual_charge` was treated as 0 (full refund); a missing `duration` was charged as 10 s; negative durations were billed. All are rejected now.
 - Python charging: concurrent requests lost balance updates and charged one usage event several times. Balance mutations run in `BEGIN IMMEDIATE` transactions.
@@ -47,9 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control Center: the overview is `OPERATIONAL` only when the charging service and every reported 5GC NF are up; per-call RTP packet/loss figures and topology NF states are no longer invented; the reconciliation toast reports the real anomaly count.
 - `ChargingUnratedUsageHigh` alert used an invalid one-to-one `on()` match.
 
+### Removed
+- `package.json` and `package-lock.json`: the GUI is plain JavaScript and never used the React packages in them.
+
 ### Added
 - Persistent volumes for MongoDB and the S-CSCF CDR database. `start-lab.sh` refuses to migrate an existing cluster until a backup is confirmed, and no longer rewrites existing subscribers. `scripts/backup-stopped-node.sh` backs up a stopped kind node.
 - `scripts/backup-lab.sh`: back up MongoDB, S-CSCF CDRs and the Python charging database, verify a backup, and re-insert missing subscribers without changing existing ones.
+- `k8s/ims/Dockerfile` for the `ims-node` image, which existed only as a snippet in the README.
 - GitHub Actions workflow for the offline tests.
 - `tests/` Python unittest suite and the `charging_robustness_tests` / `charging_security_tests` EUnit modules.
 - `scripts/sync-exporter-configmap.py` to regenerate or check the exporter ConfigMap.
