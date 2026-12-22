@@ -4,6 +4,31 @@ metadata:
   name: open5gs-config
   namespace: open5gs
 data:
+  # Run by the UPF at start. Subscriber traffic enters the node here, still with the UE's own
+  # address; behind the UPF's NAT nothing can tell it from the node's traffic any more.
+  ue-firewall.sh: |
+    set -e
+    ipt() { iptables -t mangle "$@"; }   # the mangle table: kube-proxy adds nothing there
+    chain() {                            # chain NAME HOOK: empty it, or create and attach it
+      if ipt -F "$1" 2>/dev/null; then return; fi
+      ipt -N "$1"
+      ipt -A "$2" -i ogstun -j "$1"
+    }
+
+    # To the node itself: SIP and RTP of the IMS bearer, and ping
+    chain ALLO-UE-NODE INPUT
+    ipt -A ALLO-UE-NODE -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    ipt -A ALLO-UE-NODE -s 10.46.0.0/16 -d 10.46.0.1 -p udp --dport 5060 -j RETURN
+    ipt -A ALLO-UE-NODE -s 10.46.0.0/16 -d 10.46.0.1 -p udp --dport 20000:20100 -j RETURN
+    ipt -A ALLO-UE-NODE -p icmp --icmp-type echo-request -j RETURN
+    ipt -A ALLO-UE-NODE -j DROP
+
+    # Through the node: not to pods, services or the kind network; the internet is allowed
+    chain ALLO-UE-FORWARD FORWARD
+    for net in 10.244.0.0/16 10.96.0.0/16 172.19.0.0/16; do
+      ipt -A ALLO-UE-FORWARD -d "$net" -j DROP
+    done
+
   nrf.yaml: |
     logger:
       level: info

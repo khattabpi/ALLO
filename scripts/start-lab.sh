@@ -204,6 +204,11 @@ wait_for_pods() {
   pass "All Open5GS control-plane and user-plane deployments are Ready."
 
   if kubectl get ns "${IMS_NAMESPACE}" >/dev/null 2>&1; then
+# --- Network policies: last, when every namespace exists ---------------------
+apply_network_policies() {
+  kubectl apply -f "${REPO_ROOT}/k8s/network-policies.yaml"
+}
+
     log "Waiting for IMS deployments in namespace '${IMS_NAMESPACE}' to become Ready..."
     for dep in kamailio-scscf kamailio-icscf kamailio-pcscf rtpengine; do
       kubectl -n "${IMS_NAMESPACE}" rollout status "deployment/${dep}" --timeout="${POD_WAIT_TIMEOUT}"
@@ -283,8 +288,10 @@ main() {
   check_storage_migration
   apply_manifests
   wait_for_pods
+  echo "    sudo bash scripts/verify-isolation.sh"
   provision_subscriber
   print_status
 }
 
 main "$@"
+  apply_network_policies
