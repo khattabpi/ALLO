@@ -449,6 +449,10 @@ data:
             if (is_method("BYE") && is_known_dlg() && $dlg_var(start_ts) != $null) {
                 setflag(1);
                 $var(duration) = $TS - $dlg_var(start_ts);
+                # The times are whole seconds. An answered call lasts at least one, 0 means unanswered.
+                if ($var(duration) < 1) {
+                    $var(duration) = 1;
+                }
                 # SIP header values are untrusted. SQLite escapes a quote by doubling it;
                 # {sql.val} and {s.escape.common} use backslashes and are NOT safe here.
                 # One CDR per call: both sides may hang up at once, or a BYE may arrive again
@@ -507,8 +511,10 @@ data:
             setflag(2);
             setflag(4);
             dlg_manage();
-            $dlg_var(caller) = $fu;
-            $dlg_var(callee) = $ru;
+            # One spelling per subscriber, so that the CDR can be billed. lookup("location")
+            # goes by the user part only; the rest of the dialled URI is the caller's choice.
+            $dlg_var(caller) = "sip:" + $fU + "@ims.lab";
+            $dlg_var(callee) = "sip:" + $rU + "@ims.lab";
             $dlg_var(callid) = $ci;
             $dlg_var(from_tag) = $ft;
             $dlg_var(src_ip) = $si;

@@ -499,10 +499,12 @@ bash scripts/start-lab.sh
 ```
 
 **Lost or replaced Secret.** The users in the data still have the old passwords, so nothing can
-log in. Remove the users with authentication switched off for a moment, then run `start-lab.sh`,
-which switches it on again and creates them with the current Secret:
+log in. Create the Secret if it is missing (MongoDB cannot start without it), remove the users
+with authentication switched off for a moment, then run `start-lab.sh`, which switches it on
+again, creates them with the current Secret and restarts the functions that use it:
 
 ```bash
+bash -c 'source scripts/mongo-lib.sh && mongo_ensure_secret'
 kubectl -n open5gs patch statefulset mongodb --type=json \
   -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--bind_ip_all"]}]'
 kubectl -n open5gs rollout status statefulset/mongodb

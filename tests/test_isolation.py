@@ -89,9 +89,9 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("-n 127.0.0.1:22222", command)
         self.assertEqual(1, len(documents("ims", "rtpengine.yaml")), "no Service for the control port")
 
-    def test_pods_with_a_configmap_restart_when_it_changes(self):
+    def test_pods_restart_when_their_configmap_or_secret_changes(self):
         for name, template in workloads():
-            if any("configMap" in v for v in template["spec"].get("volumes", [])):
+            if name == "mongodb" or any("configMap" in v for v in template["spec"].get("volumes", [])):
                 self.assertEqual("CONFIG_HASH", template["metadata"]["annotations"]["allo/config-hash"], name)
 
     def test_config_hash_follows_the_configuration(self):
@@ -162,6 +162,8 @@ class SubscriberDatabaseTests(unittest.TestCase):
     def test_retransmission_check_comes_before_the_cdr(self):
         cfg = self.config["scscf.cfg"]
         self.assertLess(cfg.index('is_method("BYE") && t_check_trans()'), cfg.index("INSERT INTO cdrs"))
+        self.assertRegex(cfg, r"if \(\$var\(duration\) < 1\) \{\s+\$var\(duration\) = 1;")
+        self.assertIn('$dlg_var(callee) = "sip:" + $rU + "@ims.lab";', cfg)
         self.assertIn('is_method("BYE") && is_known_dlg() && $dlg_var(start_ts) != $null', cfg)
 
 

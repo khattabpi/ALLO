@@ -104,15 +104,18 @@ data:
     UE3_ROAMING_VOICE = (0.10, 0.04)
     SUBSCRIBERS = ("sip:ue1@ims.lab", "sip:ue2@ims.lab", "sip:ue3@ims.lab")
     ROAMING_SUBSCRIBER = "sip:ue3@ims.lab"
+    IMSI_URIS = {"sip:602030000000001@ims.lab": SUBSCRIBERS[0], "sip:602040000000002@ims.lab": SUBSCRIBERS[1],
+                 "sip:602030000000003@ims.lab": SUBSCRIBERS[2]}
 
     def call_type(caller, callee):
-        return "roaming" if ROAMING_SUBSCRIBER in (caller, callee) else "domestic"
+        return "roaming" if ROAMING_SUBSCRIBER in (IMSI_URIS.get(caller, caller), IMSI_URIS.get(callee, callee)) else "domestic"
 
     def cdr_totals(groups):
         """Calls, seconds and revenue from (caller, callee, calls, seconds, answered calls) rows."""
         t = {"total_cdrs": 0, "total_duration": 0, "domestic_cdrs": 0, "domestic_duration": 0,
              "roaming_cdrs": 0, "roaming_duration": 0, "revenue_domestic": 0.0, "revenue_roaming": 0.0}
         for caller, callee, calls, seconds, answered in groups:
+            caller, callee = IMSI_URIS.get(caller, caller), IMSI_URIS.get(callee, callee)
             kind = call_type(caller, callee)
             for prefix in ("total", kind):
                 t[f"{prefix}_cdrs"] += calls

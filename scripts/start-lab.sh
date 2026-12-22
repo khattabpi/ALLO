@@ -159,11 +159,16 @@ apply_manifests() {
   log "Applying Open5GS 5GC manifests in ${REPO_ROOT}/k8s/..."
   kubectl apply -f "${REPO_ROOT}/k8s/namespace.yaml"
   mongo_ensure_secret
-  kubectl apply -f "${REPO_ROOT}/k8s/mongodb.yaml"
+  # MongoDB and its clients read the passwords at start, so a new Secret must restart them too
+  local secret
+  secret="$(mktemp)"
+  kubectl -n "${NAMESPACE}" get secret mongodb-auth -o jsonpath='{.metadata.uid} {.metadata.resourceVersion}' >"${secret}"
+  apply_workload "${REPO_ROOT}/k8s/mongodb.yaml" "${secret}"
   kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
   mongo_ensure_users
   kubectl apply -f "${REPO_ROOT}/k8s/configmap.yaml"
-  apply_workload "${REPO_ROOT}/k8s/control-plane.yaml" "${REPO_ROOT}/k8s/configmap.yaml"
+  apply_workload "${REPO_ROOT}/k8s/control-plane.yaml" "${REPO_ROOT}/k8s/configmap.yaml" "${secret}"
+  rm -f "${secret}"
   apply_workload "${REPO_ROOT}/k8s/upf.yaml" "${REPO_ROOT}/k8s/configmap.yaml"
 
   if [ -d "${REPO_ROOT}/k8s/ims" ]; then
