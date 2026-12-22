@@ -67,13 +67,14 @@ class ReconciliationEngine:
                 anomalies.append(f"Duplicate rated record detected: source_record_id='{dup['source_record_id']}' (count={dup['cnt']})")
 
             # 3. Check for Duplicate CHARGE Transactions for the same leg, whether it was
-            #    charged directly or by consuming a reservation
+            #    charged directly or by consuming a reservation. Older versions ran every
+            #    simulate-call under the one session "sess-sim-001"; those are separate calls.
             cur.execute(f"""
             SELECT {CHARGED_LEG_SQL} AS leg, COUNT(*) as cnt
             FROM charging_transactions
             WHERE transaction_type = 'CHARGE'
             GROUP BY leg
-            HAVING cnt > 1;
+            HAVING cnt > 1 AND leg IS NOT 'sess-sim-001';
             """)
             dup_txs = cur.fetchall()
             for dtx in dup_txs:

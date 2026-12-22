@@ -94,6 +94,31 @@ class RatingCliTests(unittest.TestCase):
         self.assertEqual(0, self.rate(call))
         self.assertEqual(30.0, self.balance("acc-ue3"))
 
+    def test_call_reported_to_the_api_is_not_billed_again(self):
+        call = dict(self.cdr(7, "call-api@x"), callee="sip:ue3@ims.lab")
+        for leg, account in (("originating", "acc-ue1"), ("terminating", "acc-ue3")):
+            event = cli.UsageEvent(id=cli.leg_key("call-api@x", leg), source="api", service_type="voice", leg=leg,
+                                   caller_id=account, callee_id=account, duration_seconds=10)
+            self.assertTrue(self.bm.debit_account(account, self.re.rate_event(event))[0])
+        self.assertEqual(0, self.rate(call))
+        self.assertAlmostEqual(29.5, self.balance("acc-ue3"), places=4)
+        later = dict(call, id=8, start_time="2999-01-01 10:00:00", end_time="2999-01-01 10:00:10")
+        self.assertEqual(0.25, self.rate(later), "a later call with the same Call-ID")
+        self.assertAlmostEqual(29.0, self.balance("acc-ue3"), places=4)
+
+    def test_unanswered_call_writes_no_ledger_entry(self):
+        before = len(self.bm.get_account_transactions("acc-ue1"))
+        self.assertEqual(0, self.rate(self.cdr(9, "call-zero@x", duration=0)))
+        self.assertEqual(before, len(self.bm.get_account_transactions("acc-ue1")))
+
+    def test_simulations_of_older_versions_are_not_duplicates(self):
+        for _ in range(2):  # they all used this one session id, which reserve_balance refuses today
+            _, _, res = self.bm.reserve_balance("acc-ue1", 0.5, f"s{_}", "voice")
+            self.assertTrue(self.bm.consume_reservation(res.id, 0.25, "x")[0])
+        with self.db.transaction() as con:
+            con.execute("UPDATE charging_reservations SET session_id = 'sess-sim-001'")
+        self.assertEqual("PASS", ReconciliationEngine(self.db).run_reconciliation()["status"])
+
     def test_only_new_data_is_charged(self):
         self.assertEqual(10 * MB, self.data(10 * MB)[3])
         self.assertIsNone(self.data(10 * MB))

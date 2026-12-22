@@ -159,11 +159,11 @@ handle_request(<<"GET">>, <<"/v1/accounts/", Rest/binary>>, Req) ->
 %%--------------------------------------------------------------------
 handle_request(<<"POST">>, <<"/v1/rating/quote">>, Req0) ->
     with_json_body(Req0, fun(Body, Req) ->
-        AccountId   = maps:get(<<"account_id">>, Body, undefined),
-        Destination = maps:get(<<"destination">>, Body, <<"domestic">>),
-        ServiceType = maps:get(<<"service_type">>, Body, <<"voice">>),
-        DNN         = maps:get(<<"dnn">>, Body, <<"any">>),
-        Duration    = maps:get(<<"duration">>, Body, maps:get(<<"units">>, Body, 0.0)),
+        AccountId   = field([<<"account_id">>], Body, undefined),
+        Destination = field([<<"destination">>], Body, <<"domestic">>),
+        ServiceType = field([<<"service_type">>], Body, <<"voice">>),
+        DNN         = field([<<"dnn">>], Body, <<"any">>),
+        Duration    = field([<<"duration">>, <<"units">>], Body, 0.0),
 
         case AccountId =/= undefined of
             false ->
@@ -185,15 +185,16 @@ handle_request(<<"POST">>, <<"/v1/rating/quote">>, Req0) ->
 %%--------------------------------------------------------------------
 handle_request(<<"POST">>, <<"/v1/charging/reserve">>, Req0) ->
     with_json_body(Req0, fun(Body, Req) ->
-        AccountId   = maps:get(<<"account_id">>, Body, undefined),
-        SessionId   = maps:get(<<"session_id">>, Body, undefined),
-        ServiceType = maps:get(<<"service_type">>, Body, <<"voice">>),
-        EstAmount   = maps:get(<<"estimated_amount">>, Body, maps:get(<<"amount">>, Body, undefined)),
+        AccountId   = field([<<"account_id">>], Body, undefined),
+        SessionId   = field([<<"session_id">>], Body, undefined),
+        ServiceType = field([<<"service_type">>], Body, <<"voice">>),
+        EstAmount   = field([<<"estimated_amount">>, <<"amount">>], Body, undefined),
 
         case {AccountId, SessionId, EstAmount} of
             {undefined, _, _} -> reply_error(400, <<"Missing required field: account_id">>, Req);
             {_, undefined, _} -> reply_error(400, <<"Missing required field: session_id">>, Req);
             {_, _, undefined} -> reply_error(400, <<"Missing required field: estimated_amount">>, Req);
+            _ when not is_binary(ServiceType) -> reply_error(400, <<"Invalid field: service_type">>, Req);
             _ ->
                 case with_leg(SessionId, Body, fun(Key) -> charging_server:reserve(AccountId, Key, ServiceType, EstAmount) end) of
                     {ok, Res} ->
@@ -215,9 +216,9 @@ handle_request(<<"POST">>, <<"/v1/charging/reserve">>, Req0) ->
 %%--------------------------------------------------------------------
 handle_request(<<"POST">>, <<"/v1/charging/consume">>, Req0) ->
     with_json_body(Req0, fun(Body, Req) ->
-        AccountId   = maps:get(<<"account_id">>, Body, undefined),
-        SessionId   = maps:get(<<"session_id">>, Body, undefined),
-        ActualCharge = maps:get(<<"actual_charge">>, Body, maps:get(<<"amount">>, Body, undefined)),
+        AccountId   = field([<<"account_id">>], Body, undefined),
+        SessionId   = field([<<"session_id">>], Body, undefined),
+        ActualCharge = field([<<"actual_charge">>, <<"amount">>], Body, undefined),
 
         case {AccountId, SessionId, ActualCharge} of
             {undefined, _, _} -> reply_error(400, <<"Missing required field: account_id">>, Req);
@@ -242,8 +243,8 @@ handle_request(<<"POST">>, <<"/v1/charging/consume">>, Req0) ->
 %%--------------------------------------------------------------------
 handle_request(<<"POST">>, <<"/v1/charging/refund">>, Req0) ->
     with_json_body(Req0, fun(Body, Req) ->
-        AccountId = maps:get(<<"account_id">>, Body, undefined),
-        SessionId = maps:get(<<"session_id">>, Body, undefined),
+        AccountId = field([<<"account_id">>], Body, undefined),
+        SessionId = field([<<"session_id">>], Body, undefined),
 
         case {AccountId, SessionId} of
             {undefined, _} -> reply_error(400, <<"Missing required field: account_id">>, Req);
@@ -278,7 +279,7 @@ handle_request(<<"POST">>, <<"/v1/accounts/", Rest/binary>>, Req0) ->
     case Parts of
         [AccountId, Action] when Action =:= <<"topup">> orelse Action =:= <<"recharge">> ->
             with_json_body(Req0, fun(Body, Req) ->
-                Amount = maps:get(<<"amount">>, Body, undefined),
+                Amount = field([<<"amount">>], Body, undefined),
                 Description = maps:get(<<"description">>, Body, <<"Manual Account Topup">>),
                 References = [maps:get(K, Body, undefined) || K <- [<<"reference_id">>, <<"idempotency_key">>, <<"ref_id">>]],
                 ReferenceId = case [R || R <- References, R =/= undefined, R =/= null, R =/= <<>>] of
@@ -339,10 +340,18 @@ handle_charge_call_request(Req0) ->
         end
     end).
 
+%% The first of these fields that is present and not null
+field([], _Body, Default) -> Default;
+field([Key | Rest], Body, Default) ->
+    case maps:get(Key, Body, null) of
+        null -> field(Rest, Body, Default);
+        Value -> Value
+    end.
+
 %% Runs a reservation call on the key of the requested leg, and answers with the
 %% session id and leg the client sent instead of that internal key.
 with_leg(SessionId, Body, Fun) ->
-    Leg = maps:get(<<"leg">>, Body, <<"originating">>),
+    Leg = field([<<"leg">>], Body, <<"originating">>),
     case charging_server:leg_key(SessionId, Leg) of
         {error, Reason} -> {error, Reason};
         {ok, Key} ->

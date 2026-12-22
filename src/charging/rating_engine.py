@@ -6,8 +6,23 @@ import math
 import uuid
 import datetime
 from typing import Optional, Dict, Any, Tuple
-from .models import UsageEvent, RatedEvent, Tariff, Account, TERMINATING
+from .models import UsageEvent, RatedEvent, Tariff, Account, TERMINATING, round4
 from .database import Database
+
+
+def calculate_charge(tariff: Tariff, units: float) -> Tuple[float, float, float, float]:
+    """(billable units, setup, usage, total). The same arithmetic, in the same order, as
+    charging_rating:calculate_charge in the Erlang engine. Zero usage is free, setup included."""
+    if units == 0:
+        return 0, 0.0, 0.0, 0.0
+    billable = max(units, float(tariff.min_units))
+    if tariff.rounding_policy == "CEIL":
+        billable = math.ceil(billable / tariff.granularity_units) * tariff.granularity_units
+    else:
+        billable = math.floor(billable + 0.5)
+    usage = round4(billable * (tariff.unit_rate / tariff.unit_size))
+    return billable, tariff.setup_charge, usage, round4(tariff.setup_charge + usage)
+
 
 class RatingEngine:
     def __init__(self, db: Optional[Database] = None):
@@ -15,18 +30,9 @@ class RatingEngine:
 
     def lookup_account_by_identifier(self, identifier: Optional[str]) -> Optional[Account]:
         """Resolves charging account by IMSI, SIP URI, MSISDN, or Account ID."""
-        if not identifier:
-            return None
         with self.db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("""
-            SELECT * FROM charging_accounts 
-            WHERE sip_uri = ? OR imsi = ? OR msisdn = ? OR id = ?;
-            """, (identifier, identifier, identifier, identifier))
-            row = cur.fetchone()
-            if row:
-                return Account(**dict(row))
-        return None
+            row = self.db.find_account(con, identifier)
+        return Account(**dict(row)) if row else None
 
     def resolve_account(self, event: UsageEvent) -> Optional[Account]:
         """The payer: the callee for a terminating leg, otherwise the caller."""
@@ -124,18 +130,7 @@ class RatingEngine:
         # Mathematical Rating Calculation
         if event.service_type == "voice":
             raw_qty = max(0.0, float(event.duration_seconds))
-            if raw_qty == 0.0:
-                # 0-second call (e.g. instant cancel or unanswered)
-                billable_units = 0.0
-                setup = 0.0
-                usage_cost = 0.0
-            else:
-                billable_units = max(raw_qty, float(tariff.min_units))
-                if tariff.rounding_policy == "CEIL":
-                    billable_units = math.ceil(billable_units / tariff.granularity_units) * tariff.granularity_units
-                setup = tariff.setup_charge
-                usage_cost = (billable_units / tariff.unit_size) * tariff.unit_rate
-            total = round(setup + usage_cost, 4)
+            billable_units, setup, usage_cost, total = calculate_charge(tariff, raw_qty)
 
             explanation = (
                 f"[Voice Rating] Plan: {account.rate_plan} | Tariff: {tariff.id} ({destination_type}) | "
@@ -146,17 +141,7 @@ class RatingEngine:
 
         elif event.service_type == "data":
             raw_qty = float(event.bytes_uploaded + event.bytes_downloaded)
-            if raw_qty == 0:
-                billable_units = 0.0
-                setup = 0.0
-                usage_cost = 0.0
-            else:
-                billable_units = max(raw_qty, float(tariff.min_units))
-                if tariff.rounding_policy == "CEIL":
-                    billable_units = math.ceil(billable_units / tariff.granularity_units) * tariff.granularity_units
-                setup = tariff.setup_charge
-                usage_cost = (billable_units / tariff.unit_size) * tariff.unit_rate
-            total = round(setup + usage_cost, 4)
+            billable_units, setup, usage_cost, total = calculate_charge(tariff, raw_qty)
 
             explanation = (
                 f"[Data Rating] Plan: {account.rate_plan} | Tariff: {tariff.id} (DNN: {dnn}, {destination_type}) | "

@@ -5,6 +5,7 @@ Data models and type definitions for the Telecom Rating Engine & Balance Managem
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
 import datetime
+import math
 
 # A call has two legs, billed separately (docs/charging/charging-rules.md). The session
 # id is the key of the originating leg. '#' cannot appear in a SIP Call-ID, so the key of
@@ -12,6 +13,15 @@ import datetime
 ORIGINATING = "originating"
 TERMINATING = "terminating"
 TERMINATING_SUFFIX = "#terminating"
+
+
+def round4(value: float) -> float:
+    """Rounds money to 4 decimals, halves away from zero, exactly as the Erlang engine does.
+    The built-in round() works on the exact binary value and can differ by 0.0001."""
+    scaled = abs(value) * 10000.0
+    whole = math.floor(scaled)
+    rounded = (whole + 1 if scaled - whole >= 0.5 else whole) / 10000.0
+    return -rounded if value < 0 and rounded else rounded
 
 
 def leg_key(session_id: str, leg: str = ORIGINATING) -> str:

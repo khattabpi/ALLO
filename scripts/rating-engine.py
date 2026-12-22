@@ -80,7 +80,7 @@ def cdr_usage_id(db, cdr) -> str:
     identity = "\0".join(str(cdr[k]) for k in ("callid", "caller", "start_time"))
     return "cdr2-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
-def incoming_leg_due(db, re, event) -> bool:
+def incoming_leg_due(db, re, event, callid) -> bool:
     """True when the recipient of a CDR has to pay a roaming incoming leg.
 
     Not due: unanswered calls, recipients at home or outside the lab, calls from unknown
@@ -92,9 +92,20 @@ def incoming_leg_due(db, re, event) -> bool:
     if not caller or not callee or not callee.is_roaming or event.duration_seconds == 0:
         return False
     with db.get_connection() as con:
-        billed = con.execute("SELECT destination_type FROM rated_usage WHERE source_record_id = ? "
-                             "AND rating_status = 'RATED'", (event.id[:-len(TERMINATING_SUFFIX)],)).fetchone()
+        billed = con.execute("SELECT destination_type FROM rated_usage WHERE source_record_id IN (?, ?) "
+                             "AND rating_status = 'RATED' AND replace(created_at, 'T', ' ') >= ?",
+                             (event.id[:-len(TERMINATING_SUFFIX)], callid, event.start_time)).fetchone()
     return not (billed and billed["destination_type"] == "roaming_vplmn" and not caller.is_roaming)
+
+def billed_by_event(re, bm, cdr, leg) -> bool:
+    """True when the call script already reported this leg to the charging API of this database.
+
+    The API bills under the Call-ID. A charge from before this call started belongs to an
+    older call that had the same Call-ID.
+    """
+    payer = re.lookup_account_by_identifier(cdr["callee"] if leg == TERMINATING else cdr["caller"])
+    charge = bm.find_charge(leg_key(cdr["callid"], leg), payer.id) if payer else None
+    return bool(charge) and charge.created_at.replace("T", " ") >= str(cdr["start_time"])
 
 def cmd_rate_cdrs(args):
     db = get_db()
@@ -133,17 +144,23 @@ def cmd_rate_cdrs(args):
                 sip_code=int(cdr["sip_code"]),
                 sip_reason=cdr["sip_reason"]
             )
-            if leg == TERMINATING and not incoming_leg_due(db, re, event):
+            if leg == TERMINATING and not incoming_leg_due(db, re, event, cdr["callid"]):
                 continue
 
             rated = re.rate_event(event)
-            success = False
+            success, msg = False, ""
             status_label = rated.rating_status
-            if rated.rating_status == "RATED":
+            if rated.rating_status == "RATED" and event.duration_seconds == 0:
+                success, status_label = True, "NOT_CHARGED"
+            elif billed_by_event(re, bm, cdr, leg):
+                success, msg = True, "Idempotent: billed by a charge event"
+            elif rated.rating_status == "RATED":
                 success, msg, tx = bm.debit_account(rated.account_id, rated)
                 status_label = "REJECTED"
             if not success:
                 error_count += 1
+            elif status_label == "NOT_CHARGED":
+                pass
             elif "Idempotent" in msg:
                 status_label = "EXISTING"
                 skipped_count += 1
@@ -323,8 +340,11 @@ def cmd_history(args):
     print("═══════════════════════════════════════════════════════════════════════════════════════════════")
 
 def cmd_reconcile(args):
-    rec = ReconciliationEngine(get_db())
-    cdrs = fetch_kamailio_cdrs()
+    db = get_db()
+    rec, re, bm = ReconciliationEngine(db), RatingEngine(db), BalanceManager(db)
+    # The CDRs that rate-cdrs has to bill
+    cdrs = [c for c in fetch_kamailio_cdrs()
+            if float(c["duration"]) > 0 and not billed_by_event(re, bm, c, ORIGINATING)]
     report = rec.run_reconciliation(kamailio_cdrs_count=len(cdrs))
 
     if args.json:

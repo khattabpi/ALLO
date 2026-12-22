@@ -43,6 +43,7 @@
 ]).
 
 -define(SERVER, ?MODULE).
+-define(MAX_QUANTITY, 1.0e15).
 -define(HOLD_TTL_SECONDS, 3600).
 -define(TERMINATING_SUFFIX, <<"#terminating">>).
 
@@ -264,14 +265,23 @@ load_ledger(Seed) ->
                         {charging_ledger, 1, Crc, Data} when is_binary(Data) ->
                             Crc = erlang:crc32(Data),
                             {Accounts, Reservations, Transactions} = binary_to_term(Data),
-                            {ok, Seed#state{accounts = Accounts, reservations = Reservations,
-                                            transactions = Transactions}};
+                            %% Older versions stored a numeric session id as an integer
+                            {ok, Seed#state{
+                                accounts = Accounts,
+                                reservations = maps:from_list(
+                                    [{text_key(K), H#reservation{session_id = text_key(K)}}
+                                     || {K, H} <- maps:to_list(Reservations)]),
+                                transactions = [T#transaction{reference_id = text_key(T#transaction.reference_id)}
+                                                || T <- Transactions]}};
                         _ -> {error, unknown_format}
                     catch
                         _:_ -> {error, corrupt}
                     end
             end
     end.
+
+text_key(Key) when is_integer(Key) -> integer_to_binary(Key);
+text_key(Key) -> Key.
 
 save_ledger(Old, New) ->
     Ledger = {New#state.accounts, New#state.reservations, New#state.transactions},
@@ -366,7 +376,7 @@ do_reserve(AccountId, RawSessionId, ServiceType, Amount, State) ->
             end,
             %% A released or expired hold may be taken again; a billed leg may not.
             Taken = lists:member(HoldStatus, [<<"ACTIVE">>, <<"CONSUMED">>]),
-            Charged = find_charge_transaction(SessionId, State) =/= none,
+            Charged = find_leg_charge(SessionId, Account#account.id, State) =/= none,
             Active = Account#account.status =:= <<"ACTIVE">>,
             if
                 Taken -> {{error, duplicate_session_id}, State};
@@ -489,7 +499,7 @@ bill_leg(Key, Account, Hold, ChargeF, RefType, Description, State) ->
     end,
     OldAvail = Account#account.balance_available,
     NewAvail = round4(OldAvail + Held - ChargeF),
-    AlreadyCharged = find_charge_transaction(Key, State) =/= none,
+    AlreadyCharged = find_leg_charge(Key, Account#account.id, State) =/= none,
     if
         AlreadyCharged ->
             {error, already_charged};
@@ -611,7 +621,11 @@ do_charge_call(CallMap, State) when is_map(CallMap) ->
                     Payer = resolve_payer(Leg, AccountQuery, Caller, Callee, State),
                     %% A replay is answered from the original CHARGE entry, so it never
                     %% depends on the replayed request resolving to an account.
-                    case find_leg_charge(SessionId, Key, Payer, State) of
+                    PayerId = case Payer of
+                        {ok, #account{id = Id}} -> Id;
+                        _ -> none
+                    end,
+                    case find_leg_charge(Key, PayerId, State) of
                         {ok, PrevTx} ->
                             {{ok, existing_charge_result(SessionId, Leg, PrevTx, State)}, State};
                         none ->
@@ -630,7 +644,7 @@ resolve_party(Uri, State) ->
 
 %% Only a voice call has a terminating leg.
 call_leg(CallMap, AccountQuery, Caller, Callee, State) ->
-    case {maps:get(<<"service_type">>, CallMap, <<"voice">>), first_present([<<"leg">>], CallMap)} of
+    case {service_type(CallMap), first_present([<<"leg">>], CallMap)} of
         {<<"voice">>, undefined} ->
             case resolve_account(AccountQuery, State) of
                 {ok, Account} when Callee =:= {ok, Account}, Caller =/= {ok, Account} -> <<"terminating">>;
@@ -666,7 +680,7 @@ resolve_payer(Leg, AccountQuery, Caller, Callee, State) ->
 charge_new_leg(_SessionId, _Leg, _Key, {error, Reason}, _CallMap, State) ->
     {{error, Reason}, State};
 charge_new_leg(SessionId, Leg, Key, {ok, Account}, CallMap, State) ->
-    ServiceType = maps:get(<<"service_type">>, CallMap, <<"voice">>),
+    ServiceType = service_type(CallMap),
     DNN = maps:get(<<"dnn">>, CallMap, undefined),
     Hold = case maps:find(Key, State#state.reservations) of
         {ok, #reservation{status = <<"ACTIVE">>} = H} -> H;
@@ -749,18 +763,17 @@ rate_and_bill(SessionId, Leg, Key, Account, Hold, ServiceType, DNN, Units, State
             end
     end.
 
-find_charge_transaction(Key, State) ->
-    find_charge(fun(T) -> T#transaction.reference_id =:= Key end, State).
-
 %% Older ledgers stored the incoming charge of a roaming callee under the plain
 %% session id, so that entry also counts as this account's terminating leg.
-find_leg_charge(SessionId, Key, {ok, #account{id = PayerId}}, State) when Key =/= SessionId ->
+find_leg_charge(Key, PayerId, State) ->
+    PlainId = case binary:split(Key, ?TERMINATING_SUFFIX) of
+        [SessionId, <<>>] -> SessionId;
+        _ -> none
+    end,
     find_charge(fun(T) ->
         T#transaction.reference_id =:= Key orelse
-        (T#transaction.reference_id =:= SessionId andalso T#transaction.account_id =:= PayerId)
-    end, State);
-find_leg_charge(_SessionId, Key, _Payer, State) ->
-    find_charge_transaction(Key, State).
+        (T#transaction.reference_id =:= PlainId andalso T#transaction.account_id =:= PayerId)
+    end, State).
 
 find_charge(Match, State) ->
     case lists:search(fun(T) -> T#transaction.transaction_type =:= <<"CHARGE">> andalso Match(T) end,
@@ -891,6 +904,7 @@ resolve_account(Query, State) when is_binary(Query) ->
                             A#account.sip_uri =:= Query orelse
                             A#account.imsi =:= Query orelse
                             A#account.msisdn =:= Query orelse
+                            <<"sip:", (A#account.imsi)/binary, "@ims.lab">> =:= Query orelse
                             (Query =:= <<"1">> andalso A#account.id =:= <<"acc-ue1">>) orelse
                             (Query =:= <<"2">> andalso A#account.id =:= <<"acc-ue2">>) orelse
                             (Query =:= <<"3">> andalso A#account.id =:= <<"acc-ue3">>) orelse
@@ -966,6 +980,12 @@ transaction_to_map(#transaction{} = T) ->
         <<"created_at">> => T#transaction.created_at
     }.
 
+service_type(Map) ->
+    case first_present([<<"service_type">>], Map) of
+        undefined -> <<"voice">>;
+        ServiceType -> ServiceType
+    end.
+
 %% Returns the value of the first key that is present with a non-null value.
 first_present([], _Map) ->
     undefined;
@@ -1015,40 +1035,22 @@ safe_to_positive_float(Val) ->
             {error, invalid_amount}
     end.
 
-safe_to_float(N) when is_integer(N) -> {ok, float(N)};
-safe_to_float(N) when is_float(N) ->
-    case is_finite(N) of
-        true -> {ok, N};
-        false -> {error, not_finite}
-    end;
+%% A number, or text holding a plain decimal, up to MAX_QUANTITY. Larger numbers lose precision.
+safe_to_float(N) when is_number(N), abs(N) =< ?MAX_QUANTITY -> {ok, float(N)};
+safe_to_float(N) when is_number(N) -> {error, out_of_range};
 safe_to_float(B) when is_binary(B) ->
     Trimmed = string:trim(B),
     case catch binary_to_float(Trimmed) of
         F when is_float(F) ->
-            case is_finite(F) of
-                true -> {ok, F};
-                false -> {error, not_finite}
-            end;
+            safe_to_float(F);
         _ ->
             case catch binary_to_integer(Trimmed) of
-                I when is_integer(I) -> {ok, float(I)};
+                I when is_integer(I) -> safe_to_float(I);
                 _ -> {error, not_numeric}
             end
     end;
-safe_to_float(L) when is_list(L) ->
-    %% JSON arrays also decode to lists; only character lists are numeric input.
-    case io_lib:printable_unicode_list(L) of
-        true -> safe_to_float(unicode:characters_to_binary(L));
-        false -> {error, invalid_type}
-    end;
 safe_to_float(_) ->
     {error, invalid_type}.
-
-is_finite(F) ->
-    F =/= infinity andalso F =/= '-infinity' andalso not is_nan(F).
-
-is_nan(F) ->
-    F /= F.
 
 to_float(Val) ->
     case safe_to_float(Val) of

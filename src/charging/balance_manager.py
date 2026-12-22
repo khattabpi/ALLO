@@ -11,7 +11,7 @@ import math
 import uuid
 import datetime
 from typing import Optional, Dict, Any, List, Tuple
-from .models import Account, Transaction, Reservation, RatedEvent, TERMINATING_SUFFIX
+from .models import Account, Transaction, Reservation, RatedEvent, TERMINATING_SUFFIX, round4
 from .database import Database
 
 HOLD_TTL_SECONDS = 3600
@@ -85,15 +85,10 @@ class BalanceManager:
             self._release(con, res, "EXPIRED")
 
     def get_account(self, account_id: str) -> Optional[Account]:
-        """Fetches account by ID, IMSI, or SIP URI."""
+        """Fetches account by any of its identities (see Database.find_account)."""
         with self.db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("SELECT * FROM charging_accounts WHERE id = ? OR imsi = ? OR sip_uri = ?;",
-                        (account_id, account_id, account_id))
-            row = cur.fetchone()
-            if row:
-                return Account(**dict(row))
-        return None
+            row = self.db.find_account(con, account_id)
+        return Account(**dict(row)) if row else None
 
     def topup_account(self, account_id: str, amount: float, description: str = "Prepaid top-up",
                       reference_id: Optional[str] = None) -> Tuple[bool, str, Optional[Transaction]]:
@@ -108,12 +103,11 @@ class BalanceManager:
             return False, "Top-up amount must be a finite, strictly positive number.", None
         if reference_id in RESERVED_REFERENCES:
             return False, f"Reference '{reference_id}' is reserved for the opening balance.", None
-        amount_f = round(amount_f, 4)
+        amount_f = round4(amount_f)
 
         with self.db.transaction() as con:
             cur = con.cursor()
-            cur.execute("SELECT * FROM charging_accounts WHERE id = ? OR imsi = ?;", (account_id, account_id))
-            row = cur.fetchone()
+            row = self.db.find_account(con, account_id)
             if not row:
                 return False, f"Account '{account_id}' not found.", None
 
@@ -129,7 +123,7 @@ class BalanceManager:
                     return True, f"Idempotent: top-up reference '{reference_id}' already applied in transaction {existing['id']}.", Transaction(**dict(existing))
 
             bal_before = acc.balance_available
-            bal_after = round(bal_before + amount_f, 4)
+            bal_after = round4(bal_before + amount_f)
             now_str = datetime.datetime.utcnow().isoformat()
             tx_id = f"tx-topup-{uuid.uuid4().hex[:8]}"
             stored_ref = reference_id or tx_id
@@ -190,7 +184,7 @@ class BalanceManager:
             held = hold["reserved_amount"] if hold else 0.0
 
             # 3. Check Balance
-            if round(acc.balance_available + held - amount, 4) < 0:
+            if round4(acc.balance_available + held - amount) < 0:
                 now_str = datetime.datetime.utcnow().isoformat()
                 # Record rejected rating in rated_usage (committed with this transaction)
                 cur.execute("""
@@ -209,9 +203,9 @@ class BalanceManager:
 
             # 4. Perform Atomic Balance Deduction
             bal_before = acc.balance_available
-            bal_after = round(bal_before + held - amount, 4)
-            reserved_after = round(acc.balance_reserved - held, 4)
-            consumed_after = round(acc.balance_consumed + amount, 4)
+            bal_after = round4(bal_before + held - amount)
+            reserved_after = round4(acc.balance_reserved - held)
+            consumed_after = round4(acc.balance_consumed + amount)
             now_str = datetime.datetime.utcnow().isoformat()
             tx_id = f"tx-chg-{uuid.uuid4().hex[:8]}"
 
@@ -263,7 +257,7 @@ class BalanceManager:
         amount = _finite_number(estimated_amount)
         if amount is None or amount <= 0:
             return False, "Reservation amount must be a finite, strictly positive number.", None
-        amount = round(amount, 4)
+        amount = round4(amount)
         if amount <= 0:
             return False, "Reservation amount must be a finite, strictly positive number.", None
 
@@ -280,7 +274,7 @@ class BalanceManager:
             cur.execute("SELECT id FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';", (session_id,))
             if cur.fetchone():
                 return False, f"Duplicate active reservation for session '{session_id}'.", None
-            if self._find_charge(con, session_id):
+            if self._find_charge(con, session_id, account_id):
                 return False, f"Session '{session_id}' is already charged.", None
 
             acc = Account(**dict(row))
@@ -289,8 +283,8 @@ class BalanceManager:
             if acc.balance_available < amount:
                 return False, f"Insufficient balance to reserve {amount:.2f} (available: {acc.balance_available:.2f})", None
 
-            bal_avail_after = round(acc.balance_available - amount, 4)
-            bal_res_after = round(acc.balance_reserved + amount, 4)
+            bal_avail_after = round4(acc.balance_available - amount)
+            bal_res_after = round4(acc.balance_reserved + amount)
             now_str = datetime.datetime.utcnow().isoformat()
             res_id = f"res-{uuid.uuid4().hex[:8]}"
             tx_id = f"tx-res-{uuid.uuid4().hex[:8]}"
@@ -342,7 +336,7 @@ class BalanceManager:
         actual = _finite_number(actual_amount)
         if actual is None or actual < 0:
             return False, "Actual charge must be a finite, non-negative number.", None
-        actual = round(actual, 4)
+        actual = round4(actual)
 
         with self.db.transaction() as con:
             self._expire_reservations(con)
@@ -350,7 +344,7 @@ class BalanceManager:
             res, problem = self._open_reservation(con, reservation_id, account_id)
             if not res:
                 return False, problem, None
-            if self._find_charge(con, res.session_id):
+            if self._find_charge(con, res.session_id, res.account_id):
                 return False, f"Session '{res.session_id}' is already charged.", None
             cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (res.account_id,))
             acc = Account(**dict(cur.fetchone()))
@@ -359,19 +353,19 @@ class BalanceManager:
             now_str = datetime.datetime.utcnow().isoformat()
 
             if actual <= reserved:
-                refund = round(reserved - actual, 4)
-                bal_avail_after = round(acc.balance_available + refund, 4)
+                refund = round4(reserved - actual)
+                bal_avail_after = round4(acc.balance_available + refund)
             else:
                 # Over-consumption is only allowed when the extra amount can be
                 # collected; otherwise consumed revenue would exceed the money
                 # actually debited and the ledger would no longer reconcile.
-                extra = round(actual - reserved, 4)
+                extra = round4(actual - reserved)
                 if acc.balance_available < extra:
                     return False, (f"Insufficient balance for over-consumption: available "
                                    f"{acc.balance_available:.4f} < extra {extra:.4f} {acc.currency}"), None
-                bal_avail_after = round(acc.balance_available - extra, 4)
-            bal_res_after = round(acc.balance_reserved - reserved, 4)
-            bal_consumed_after = round(acc.balance_consumed + actual, 4)
+                bal_avail_after = round4(acc.balance_available - extra)
+            bal_res_after = round4(acc.balance_reserved - reserved)
+            bal_consumed_after = round4(acc.balance_consumed + actual)
 
             tx_id = f"tx-cons-{uuid.uuid4().hex[:8]}"
 
@@ -424,8 +418,8 @@ class BalanceManager:
         cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (res.account_id,))
         acc = Account(**dict(cur.fetchone()))
 
-        bal_avail_after = round(acc.balance_available + res.reserved_amount, 4)
-        bal_res_after = round(acc.balance_reserved - res.reserved_amount, 4)
+        bal_avail_after = round4(acc.balance_available + res.reserved_amount)
+        bal_res_after = round4(acc.balance_reserved - res.reserved_amount)
         now_str = datetime.datetime.utcnow().isoformat()
         tx_id = f"tx-rel-{uuid.uuid4().hex[:8]}"
 
@@ -461,10 +455,7 @@ class BalanceManager:
     def get_account_transactions(self, account_id: str) -> List[Transaction]:
         """Fetches complete transaction ledger for an account."""
         with self.db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("""
-            SELECT * FROM charging_transactions
-            WHERE account_id = ? OR account_id = (SELECT id FROM charging_accounts WHERE imsi = ? OR sip_uri = ?)
-            ORDER BY created_at ASC;
-            """, (account_id, account_id, account_id))
+            account = self.db.find_account(con, account_id)
+            cur = con.execute("SELECT * FROM charging_transactions WHERE account_id = ? ORDER BY created_at ASC;",
+                              (account["id"] if account else None,))
             return [Transaction(**dict(r)) for r in cur.fetchall()]

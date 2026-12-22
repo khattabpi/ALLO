@@ -25,6 +25,16 @@ class Database:
         con.execute("PRAGMA journal_mode = WAL")
         return con
 
+    @staticmethod
+    def find_account(con, identifier: Optional[str]):
+        """The account row for an id, IMSI, MSISDN, SIP URI or short name ("ue1" or "1")."""
+        return con.execute("""
+            SELECT * FROM charging_accounts
+            WHERE id = :q OR imsi = :q OR msisdn = :q OR sip_uri = :q OR 'sip:' || imsi || '@ims.lab' = :q
+               OR (:q IN ('ue1', 'ue2', 'ue3') AND id = 'acc-' || :q)
+               OR (:q IN ('1', '2', '3') AND id = 'acc-ue' || :q);
+            """, {"q": identifier}).fetchone()
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialized read-modify-write transaction for balance mutations.

@@ -16,6 +16,7 @@ import os
 import sys
 import json
 import math
+import re
 import time
 import sqlite3
 import ipaddress
@@ -26,6 +27,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
 from src.charging.models import ORIGINATING, TERMINATING, TERMINATING_SUFFIX, leg_key  # noqa: E402
+from src.charging.rating_engine import calculate_charge  # noqa: E402
 from src.charging import (
     Database, RatingEngine, BalanceManager, ReconciliationEngine,
     UsageEvent, RatedEvent, Transaction, Account, Tariff
@@ -101,6 +103,10 @@ class InvalidField(ValueError):
     """A request field is present but not a usable value (HTTP 400)."""
 
 
+MAX_QUANTITY = 1.0e15  # larger numbers lose precision; the Erlang engine has the same limit
+NUMBER_TEXT = re.compile(r"[+-]?[0-9]+(\.[0-9]+([eE][+-]?[0-9]+)?)?")
+
+
 def parse_number(body, keys, default=None, required=False, allow_zero=True):
     """Reads the first present key in ``keys`` as a finite, non-negative float.
 
@@ -112,29 +118,33 @@ def parse_number(body, keys, default=None, required=False, allow_zero=True):
         value = body.get(key)
         if value is None:
             continue
-        if isinstance(value, bool):
+        # Text must be a plain decimal; float() alone would also take "1e1", "1_0" and ".5"
+        if isinstance(value, str):
+            value = float(value) if NUMBER_TEXT.fullmatch(value.strip()) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise InvalidField(f"Invalid numeric field: {key}")
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
+        number = value
+        if not 0 <= number <= MAX_QUANTITY or (number == 0 and not allow_zero):
             raise InvalidField(f"Invalid numeric field: {key}")
-        if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
-            raise InvalidField(f"Invalid numeric field: {key}")
-        return number
+        return float(number)
     if required:
         raise InvalidField(f"Missing required field: {keys[0]}")
     return default
 
 
-def optional_text(body, key):
+def optional_text(body, key, numbers=True):
+    """The field as text, or None when it is missing or null. Ids may be sent as numbers."""
     value = body.get(key)
-    if value is None:
-        return None
-    if isinstance(value, int) and not isinstance(value, bool):
+    if numbers and isinstance(value, int) and not isinstance(value, bool):
         return str(value)
-    if not isinstance(value, str):
+    if value is not None and not isinstance(value, str):
         raise InvalidField(f"Invalid field: {key}")
-    return value or None
+    return value
+
+
+def service_type(body):
+    value = optional_text(body, "service_type", numbers=False)
+    return "voice" if value is None else value
 
 
 class ChargingApiHandler(BaseHTTPRequestHandler):
@@ -424,8 +434,8 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def handle_rating_quote(self):
         body = self.read_json_body()
-        acc_id = body.get("account_id")
-        if not acc_id:
+        acc_id = optional_text(body, "account_id")
+        if acc_id is None:
             self.reply_error("Missing required field: account_id", 400)
             return
 
@@ -435,9 +445,9 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             return
 
         dest = body.get("destination", "domestic")
-        service = body.get("service_type", "voice")
-        dnn = body.get("dnn", "any")
-        duration = parse_number(body, ["duration", "units"], default=60.0)
+        service = service_type(body)
+        dnn = optional_text(body, "dnn", numbers=False)
+        duration = parse_number(body, ["duration", "units"], default=0.0)
 
         # Same classification rule as the Erlang service: the price class is where the
         # subscriber is served. "roaming_vplmn" asks what a home subscriber would pay abroad.
@@ -460,12 +470,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             return
 
         t = dict(row)
-        min_u = max(duration, float(t["min_units"]))
-        gran = float(t["granularity_units"])
-        billable = int(math.ceil(min_u / gran) * gran) if duration else 0
-        usage_charge = round(billable * (float(t["unit_rate"]) / float(t["unit_size"])), 4)
-        setup_charge = round(float(t["setup_charge"]), 4) if duration else 0.0
-        total_charge = round(setup_charge + usage_charge, 4)
+        billable, setup_charge, usage_charge, total_charge = calculate_charge(Tariff(**t), duration)
 
         self.reply_json({
             "account_id": account.id,
@@ -506,12 +511,12 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             "idempotent_replay": msg.startswith("Idempotent")
         })
 
-    def read_leg_request(self):
+    def read_leg_request(self, id_fields=("session_id",)):
         """Body, session id, leg and idempotency key of a charging request."""
         body = self.read_json_body()
-        session_id = optional_text(body, "session_id") or optional_text(body, "call_id")
+        session_id = next((v for v in (optional_text(body, k) for k in id_fields) if v is not None), None)
         if not session_id:
-            raise InvalidField("Missing required field: session_id or call_id")
+            raise InvalidField(f"Missing required field: {' or '.join(id_fields)}")
         if TERMINATING_SUFFIX in session_id:
             raise InvalidField("Invalid field: session_id")
         leg = optional_text(body, "leg")
@@ -531,7 +536,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
     def handle_reserve(self):
         body, session_id, leg = self.read_leg_request()
         account_id = optional_text(body, "account_id")
-        if not account_id:
+        if account_id is None:
             raise InvalidField("Missing required field: account_id")
         amount = parse_number(body, ["estimated_amount", "amount"], required=True, allow_zero=False)
         account = rating_engine.lookup_account_by_identifier(account_id)
@@ -541,7 +546,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
         leg = leg or ORIGINATING
         ok, msg, res = balance_manager.reserve_balance(account.id, amount, leg_key(session_id, leg),
-                                                       body.get("service_type", "voice"))
+                                                       service_type(body))
         if not ok:
             self.reply_refusal(msg)
             return
@@ -561,7 +566,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         """Shared by consume and refund: ``close(reservation, account_id)`` does the work."""
         body, session_id, leg = self.read_leg_request()
         account_id = optional_text(body, "account_id")
-        if not account_id:
+        if account_id is None:
             raise InvalidField("Missing required field: account_id")
         res = balance_manager.find_reservation(leg_key(session_id, leg or ORIGINATING))
         account = rating_engine.lookup_account_by_identifier(account_id)
@@ -601,7 +606,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             return None, "Account not found"
         party_id = callee if leg == TERMINATING else caller
         party = lookup(party_id)
-        if not account_id:
+        if account_id is None:
             return (party, None) if party else (None, "Account not found")
         account = lookup(account_id)
         if not account:
@@ -612,11 +617,11 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def handle_charge_call(self):
         """Bills one leg of a call, or one data session (docs/charging/charging-rules.md)."""
-        body, session_id, leg = self.read_leg_request()
+        body, session_id, leg = self.read_leg_request(("session_id", "call_id"))
         account_id = optional_text(body, "account_id")
-        caller = optional_text(body, "caller")
-        callee = optional_text(body, "callee")
-        service = body.get("service_type") or "voice"
+        caller = optional_text(body, "caller", numbers=False)
+        callee = optional_text(body, "callee", numbers=False)
+        service = service_type(body)
         lookup = rating_engine.lookup_account_by_identifier
 
         if service != "voice":
@@ -638,7 +643,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             return
 
         quantity = parse_number(body, ["duration", "duration_seconds", "units"], required=True)
-        dnn = optional_text(body, "dnn")
+        dnn = optional_text(body, "dnn", numbers=False)
         hold = balance_manager.find_reservation(key)
         hold = hold if hold and hold.status == "ACTIVE" else None
         if hold and hold.account_id != payer.id:

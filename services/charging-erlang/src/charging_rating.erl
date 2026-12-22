@@ -113,7 +113,7 @@ rate_usage(#account{} = Account, CalleeOrDest, ServiceType, DNN, Units, Tariffs)
         {ok, Tariff} ->
             {ok, BillableUnits, Setup, Usage, Total} = calculate_charge(Units, Tariff),
             Explanation = iolist_to_binary(io_lib:format(
-                "Rated under ~s (~s/~s): setup ~4.4f LAB + ~p units @ ~4.4f LAB/~p units = ~4.4f LAB",
+                "Rated under ~s (~s/~s): setup ~.4f LAB + ~p units @ ~.4f LAB/~p units = ~.4f LAB",
                 [Tariff#tariff.id, ServiceType, Destination, Setup, BillableUnits, 
                  Tariff#tariff.unit_rate, Tariff#tariff.unit_size, Total])),
             
