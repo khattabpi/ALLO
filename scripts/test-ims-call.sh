@@ -380,7 +380,7 @@ try:
         'a=sendrecv\\r\\n'
     )
 
-    call_seq = int(time.time() % 100000)
+    call_seq = int(time.time())  # unique: a repeated Call-ID would not be billed again
     invite = (
         f'INVITE sip:{callee_key}@ims.lab SIP/2.0\\r\\n'
         f'Via: SIP/2.0/UDP {caller_ip}:{sip_port};rport;branch=z9hG4bK-inv-{caller_key}-{call_seq}\\r\\n'

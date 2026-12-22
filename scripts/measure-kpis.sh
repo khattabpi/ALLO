@@ -139,7 +139,7 @@ def measure_call(caller_key, callee_key):
     callee_info = UE_MAP[callee_key]
     caller_ip, caller_ns = get_ue_ip(caller_info["imsi"])
     callee_ip, callee_ns = get_ue_ip(callee_info["imsi"])
-    call_seq = int(time.time() * 1000 % 100000)
+    call_seq = int(time.time() * 1000) % 2000000000  # CSeq is a 31-bit number
 
     callee_script = f"""import socket, re, time, threading, json, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -254,7 +254,7 @@ sdp = ('v=0\\r\\n'
        f'm=audio {RTP_PORT} RTP/AVP 0 8\\r\\n'
        'a=rtpmap:0 PCMU/8000\\r\\na=rtpmap:8 PCMA/8000\\r\\na=sendrecv\\r\\n')
 
-call_id = f'call-kpi-{call_seq}@{caller_ip}'
+call_id = f'call-kpi-{int(time.time())}-{call_seq}@{caller_ip}'
 invite = ('INVITE sip:{callee_key}@ims.lab SIP/2.0\\r\\n'
           f'Via: SIP/2.0/UDP {caller_ip}:{SIP_PORT};rport;branch=z9hG4bK-kpi-inv-{call_seq}\\r\\n'
           'Max-Forwards: 70\\r\\n'

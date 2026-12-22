@@ -87,8 +87,9 @@ data:
         ("ue2", "10.46.0.1", "password123"),
         ("ue3", "10.46.0.1", "password123")
     ]
+    # These are the first-start defaults. An existing account keeps its password.
     for u, d, p in subscribers:
-        cur.execute("INSERT OR REPLACE INTO subscriber (username, domain, password) VALUES (?, ?, ?)", (u, d, p))
+        cur.execute("INSERT OR IGNORE INTO subscriber (username, domain, password) VALUES (?, ?, ?)", (u, d, p))
     con.commit()
     con.close()
     print("[✓] SQLite subscriber and CDR accounting database initialized at", db_path)
@@ -433,18 +434,26 @@ data:
 
         # In-dialog requests
         if (has_totag()) {
+            # A retransmitted BYE gets the reply its transaction already sent, and stops here
+            if (is_method("BYE") && t_check_trans()) {
+                exit;
+            }
             # A BYE cannot end a call that was never answered (dialog states 1 and 2)
             if (is_method("BYE") && is_known_dlg() && ($dlg(state) == 1 || $dlg(state) == 2)) {
                 sl_send_reply("481", "Call Not Established");
                 exit;
             }
             dlg_manage();
-            if (is_method("BYE")) {
+            # A BYE of an unknown dialog (S-CSCF restarted during the call) has no start time
+            # to bill from, so it gives no CDR.
+            if (is_method("BYE") && is_known_dlg() && $dlg_var(start_ts) != $null) {
                 setflag(1);
                 $var(duration) = $TS - $dlg_var(start_ts);
                 # SIP header values are untrusted. SQLite escapes a quote by doubling it;
                 # {sql.val} and {s.escape.common} use backslashes and are NOT safe here.
-                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) VALUES ('$(dlg_var(callid){re.subst,/'/''/g})', '$(dlg_var(caller){re.subst,/'/''/g})', '$(dlg_var(callee){re.subst,/'/''/g})', '$(dlg_var(from_tag){re.subst,/'/''/g})', '$(tt{re.subst,/'/''/g})', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP')", "ra");
+                # One CDR per call: both sides may hang up at once, or a BYE may arrive again
+                # after its transaction is gone.
+                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) SELECT '$(dlg_var(callid){re.subst,/'/''/g})', '$(dlg_var(caller){re.subst,/'/''/g})', '$(dlg_var(callee){re.subst,/'/''/g})', '$(dlg_var(from_tag){re.subst,/'/''/g})', '$(tt{re.subst,/'/''/g})', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP' WHERE NOT EXISTS (SELECT 1 FROM cdrs WHERE callid = '$(dlg_var(callid){re.subst,/'/''/g})' AND from_tag = '$(dlg_var(from_tag){re.subst,/'/''/g})' AND start_time = datetime($dlg_var(start_ts), 'unixepoch', 'localtime'))", "ra");
                 sql_result_free("ra");
                 xlog("L_INFO", "S-CSCF: Recorded CDR into SQLite for call $dlg_var(callid) (Duration: $var(duration)s)\n");
             }
