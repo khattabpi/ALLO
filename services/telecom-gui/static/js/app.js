@@ -387,7 +387,7 @@ const app = {
     const r = this.data.overview?.revenue || {};
     const rows = [["Charging service", r.status], ["Total available", `${this.formatNumber(r.total_available)} ${r.currency || "LAB"}`], ["Total consumed", `${this.formatNumber(r.total_consumed)} ${r.currency || "LAB"}`], ["Reserved", `${this.formatNumber(r.total_reserved)} ${r.currency || "LAB"}`], ["Active accounts", r.active_accounts], ["Reconciliation", r.reconciliation_status], ["Anomalies", r.anomalies_count]];
     const tx = this.data.transactions || [];
-    const txHtml = tx.length ? `<h4>Transactions (${tx.length})</h4><div class="table-responsive"><table class="data-table"><thead><tr><th>Created</th><th>Transaction</th><th>Account</th><th>Type</th><th>Amount</th><th>Reference</th></tr></thead><tbody>${tx.map(t => `<tr><td>${this.escapeHtml(t.created_at)}</td><td>${this.escapeHtml(t.transaction_id || t.id)}</td><td>${this.escapeHtml(t.account_name || t.account_id)}</td><td>${this.escapeHtml(t.type)}</td><td>${this.escapeHtml(t.amount)} LAB</td><td>${this.escapeHtml(t.reference_id)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="chart-empty-state">No transaction rows returned.</p>';
+    const txHtml = tx.length ? `<h4>Transactions (${tx.length})</h4><div class="table-responsive"><table class="data-table"><thead><tr><th>Created</th><th>Transaction</th><th>Account</th><th>Type</th><th>Amount</th><th>Reference</th></tr></thead><tbody>${tx.map(t => `<tr><td>${this.escapeHtml(t.created_at)}</td><td>${this.escapeHtml(t.transaction_id)}</td><td>${this.escapeHtml(t.account_name || t.account_id)}</td><td>${this.escapeHtml(t.transaction_type)}</td><td>${this.escapeHtml(t.amount)} LAB</td><td>${this.escapeHtml(t.reference_id)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="chart-empty-state">No transaction rows returned.</p>';
     return { count: `${tx.length} transactions`, html: `<dl class="detail-data-list">${rows.map(([k,v]) => `<div><dt>${this.escapeHtml(k)}</dt><dd>${this.escapeHtml(v)}</dd></div>`).join("")}</dl>${txHtml}` };
   },
 
@@ -1251,11 +1251,11 @@ const app = {
   _globalSearch(query) {
     const results = [];
     const q = query.toLowerCase();
+    const matches = (...fields) => fields.some(f => f != null && String(f).toLowerCase().includes(q));
 
     // Search subscribers
     (this.data.subscribers || []).forEach(s => {
-      const fields = [s.name, s.imsi, s.msisdn, s.account_id, s.sip_uri, s.hplmn, s.serving_plmn, s.rate_plan, s.gnb, s.internet?.ip, s.ims?.ip].filter(Boolean);
-      if (fields.some(f => f.toLowerCase().includes(q))) {
+      if (matches(s.name, s.imsi, s.msisdn, s.account_id, s.sip_uri, s.hplmn, s.serving_plmn, s.rate_plan, s.gnb, s.internet?.ip, s.ims?.ip)) {
         results.push({
           category: "Subscribers",
           tab: "subscribers",
@@ -1267,63 +1267,58 @@ const app = {
       }
     });
 
-    // Search overview NFs
-    const nfs = this.data.overview?.nfs || [];
-    nfs.forEach(nf => {
-      const fields = [nf.name, nf.type, nf.status, nf.ip].filter(Boolean);
-      if (fields.some(f => f.toLowerCase().includes(q))) {
+    // Search the network functions that are online
+    (this.data.overview?.core_5g?.nfs_online || []).forEach(name => {
+      if (matches(name)) {
         results.push({
           category: "Network Functions",
           tab: "overview",
           icon: "⚙️",
-          title: nf.name || nf.type,
-          sub: `${nf.type || ""} · ${nf.ip || ""} · ${nf.status || ""}`,
-          badge: nf.status || ""
+          title: name.toUpperCase(),
+          sub: "5G core network function",
+          badge: "UP"
         });
       }
     });
 
     // Search calls / CDRs
     (this.data.calls || []).forEach(c => {
-      const fields = [c.caller, c.callee, String(c.id), c.status, c.type].filter(Boolean);
-      if (fields.some(f => f.toLowerCase().includes(q))) {
+      if (matches(c.id, c.call_id, c.caller, c.callee, c.call_type, c.scenario, c.sip_code, c.sip_reason)) {
         results.push({
           category: "IMS & Traffic",
           tab: "calls",
           icon: "📞",
           title: `CDR #${c.id}: ${c.caller} → ${c.callee}`,
-          sub: `${c.type || "Voice"} · ${c.status || ""}`,
-          badge: c.status || ""
+          sub: `${c.call_type} · ${c.duration_seconds} s`,
+          badge: `${c.sip_code} ${c.sip_reason}`
         });
       }
     });
 
     // Search tariffs
     (this.data.tariffs || []).forEach(t => {
-      const fields = [t.id, t.name, t.type, t.description, t.service_type].filter(Boolean);
-      if (fields.some(f => f.toLowerCase().includes(q))) {
+      if (matches(t.tariff_id, t.rate_plan_id, t.service_type, t.destination_type, t.dnn)) {
         results.push({
           category: "Tariffs",
           tab: "charging",
           icon: "📋",
-          title: t.name || t.id,
-          sub: `${t.service_type || t.type || ""} · Rate: ${t.rate_per_unit ?? ""} ${t.currency || "LAB"}/${t.unit || "unit"}`,
-          badge: t.type || ""
+          title: t.tariff_id,
+          sub: `${t.rate_plan_id} · ${t.unit_rate} LAB per ${t.unit_size} ${t.service_type === "data" ? "bytes" : "s"}`,
+          badge: t.service_type
         });
       }
     });
 
     // Search transactions
     (this.data.transactions || []).forEach(tx => {
-      const fields = [tx.id, tx.account_id, tx.type, tx.description, String(tx.amount)].filter(Boolean);
-      if (fields.some(f => f.toLowerCase().includes(q))) {
+      if (matches(tx.transaction_id, tx.account_id, tx.transaction_type, tx.description, tx.reference_id, tx.amount)) {
         results.push({
           category: "Transactions",
           tab: "charging",
           icon: "💳",
-          title: `${tx.type || "Transaction"}: ${tx.description || tx.id}`,
-          sub: `Account: ${tx.account_id || ""} · Amount: ${tx.amount ?? ""} LAB`,
-          badge: tx.type || ""
+          title: `${tx.transaction_type}: ${tx.description || tx.transaction_id}`,
+          sub: `Account: ${tx.account_id} · Amount: ${tx.amount} LAB`,
+          badge: tx.transaction_type
         });
       }
     });
