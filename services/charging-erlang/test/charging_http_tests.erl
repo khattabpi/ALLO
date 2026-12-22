@@ -215,3 +215,15 @@ http_test_() ->
               end}
          ]
      end}.
+
+%% The listener belongs to ranch, not to this application, so it has to be closed explicitly.
+%% While it stayed open, the next start could find its own port still in use.
+stop_closes_the_port_test_() ->
+    {timeout, 30, fun() ->
+        {ok, _} = application:ensure_all_started(charging_service),
+        [begin
+             ok = application:stop(charging_service),
+             ?assertEqual({error, econnrefused}, gen_tcp:connect({127, 0, 0, 1}, 8085, [], 1000)),
+             ok = application:start(charging_service)
+         end || _ <- lists:seq(1, 20)]
+    end}.
