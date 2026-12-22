@@ -64,6 +64,36 @@ class RatingCliTests(unittest.TestCase):
         later = self.cdr(1, "call-run-12399@x", start="2026-01-03 10:00:00", end="2026-01-03 10:00:10")
         self.assertEqual(0.25, self.rate(later), "new call colliding with the old key")
 
+    def balance(self, account_id):
+        return self.bm.get_account(account_id).balance_available
+
+    def test_call_to_roaming_subscriber_bills_both_legs_once(self):
+        call = dict(self.cdr(3, "call-roam@x"), callee="sip:ue3@ims.lab")
+        self.assertEqual(0.25, self.rate(call))
+        self.assertAlmostEqual(29.5, self.balance("acc-ue3"), places=4)
+        self.assertEqual(0, self.rate(call))
+        self.assertAlmostEqual(29.5, self.balance("acc-ue3"), places=4)
+        self.assertEqual(1, ReconciliationEngine(self.db).run_reconciliation(1)["rated_cdrs_count"])
+
+    def test_no_incoming_leg_for_unanswered_or_unknown_callers(self):
+        call = dict(self.cdr(4, "call-none@x", duration=0), callee="sip:ue3@ims.lab")
+        self.assertEqual(0, self.rate(call))
+        self.rate(dict(self.cdr(5, "call-alien@x"), caller="sip:alien@ims.lab", callee="sip:ue3@ims.lab"))
+        self.assertEqual(30.0, self.balance("acc-ue3"))
+
+    def test_call_billed_under_the_old_roaming_rule_gets_no_extra_leg(self):
+        call = dict(self.cdr(6, "call-old@x"), callee="sip:ue3@ims.lab")
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO rated_usage VALUES ('r-old', 'kamailio_cdr', ?, 'acc-ue1', 'voice', "
+                        "'roaming_vplmn', 'tariff-roaming-voice', 10, 10, 0.15, 0.8, 0.95, 'LAB', 'RATED', NULL, "
+                        "'', '2026-01-01T10:05:00')", (cli.cdr_usage_id(self.db, call),))
+            con.execute("INSERT INTO charging_transactions VALUES ('tx-old', 'acc-ue1', 'CHARGE', -0.95, 50, 49.05, "
+                        "'rated_usage', ?, '', '2026-01-01T10:05:00')", (cli.cdr_usage_id(self.db, call),))
+            con.execute("UPDATE charging_accounts SET balance_available = 49.05, balance_consumed = 0.95 "
+                        "WHERE id = 'acc-ue1'")
+        self.assertEqual(0, self.rate(call))
+        self.assertEqual(30.0, self.balance("acc-ue3"))
+
     def test_only_new_data_is_charged(self):
         self.assertEqual(10 * MB, self.data(10 * MB)[3])
         self.assertIsNone(self.data(10 * MB))

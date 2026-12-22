@@ -18,6 +18,7 @@
 import hashlib
 import argparse
 import json
+import uuid
 import os
 import sys
 import subprocess
@@ -27,6 +28,7 @@ from typing import Dict, Any, List
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
+from src.charging.models import ORIGINATING, TERMINATING, TERMINATING_SUFFIX, leg_key
 from src.charging import (
     Database, RatingEngine, BalanceManager, ReconciliationEngine,
     UsageEvent, RatedEvent, Transaction, Account
@@ -78,6 +80,22 @@ def cdr_usage_id(db, cdr) -> str:
     identity = "\0".join(str(cdr[k]) for k in ("callid", "caller", "start_time"))
     return "cdr2-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
+def incoming_leg_due(db, re, event) -> bool:
+    """True when the recipient of a CDR has to pay a roaming incoming leg.
+
+    Not due: unanswered calls, recipients at home or outside the lab, calls from unknown
+    callers, and calls billed under the old rule, where a home caller already paid the
+    roaming rate for calling a roaming subscriber.
+    """
+    caller = re.lookup_account_by_identifier(event.caller_uri)
+    callee = re.lookup_account_by_identifier(event.callee_uri)
+    if not caller or not callee or not callee.is_roaming or event.duration_seconds == 0:
+        return False
+    with db.get_connection() as con:
+        billed = con.execute("SELECT destination_type FROM rated_usage WHERE source_record_id = ? "
+                             "AND rating_status = 'RATED'", (event.id[:-len(TERMINATING_SUFFIX)],)).fetchone()
+    return not (billed and billed["destination_type"] == "roaming_vplmn" and not caller.is_roaming)
+
 def cmd_rate_cdrs(args):
     db = get_db()
     re = RatingEngine(db)
@@ -95,50 +113,51 @@ def cmd_rate_cdrs(args):
     total_charged_session = 0.0
 
     print("-----------------------------------------------------------------------------------------------")
-    printf_fmt = "%-4s %-20s %-16s %-16s %-6s %-14s %-10s %-10s\n"
+    printf_fmt = "%-4s %-20s %-16s %-16s %-6s %-19s %-12s %-10s\n"
     print(printf_fmt % ("ID", "Call-ID", "Caller", "Callee", "Dur", "Destination", "Charge", "Status"))
     print("-----------------------------------------------------------------------------------------------")
 
     for cdr in cdrs:
-        cdr_id_str = cdr_usage_id(db, cdr)
-        usage_event = UsageEvent(
-            id=cdr_id_str,
-            source="kamailio_cdr",
-            service_type="voice",
-            caller_id=cdr["caller"],
-            caller_uri=cdr["caller"],
-            callee_uri=cdr["callee"],
-            duration_seconds=float(cdr["duration"]),
-            start_time=cdr["start_time"],
-            end_time=cdr["end_time"],
-            sip_code=int(cdr["sip_code"]),
-            sip_reason=cdr["sip_reason"]
-        )
+        for leg in (ORIGINATING, TERMINATING):
+            event = UsageEvent(
+                id=leg_key(cdr_usage_id(db, cdr), leg),
+                source="kamailio_cdr",
+                service_type="voice",
+                leg=leg,
+                caller_id=cdr["caller"],
+                caller_uri=cdr["caller"],
+                callee_uri=cdr["callee"],
+                duration_seconds=float(cdr["duration"]),
+                start_time=cdr["start_time"],
+                end_time=cdr["end_time"],
+                sip_code=int(cdr["sip_code"]),
+                sip_reason=cdr["sip_reason"]
+            )
+            if leg == TERMINATING and not incoming_leg_due(db, re, event):
+                continue
 
-        rated = re.rate_event(usage_event)
-        if rated.rating_status != "RATED":
-            print(printf_fmt % (cdr["id"], cdr["callid"][:18]+"..", cdr["caller"].replace("sip:",""), cdr["callee"].replace("sip:",""), f"{cdr['duration']}s", "N/A", "0.0000", rated.rating_status))
-            error_count += 1
-            continue
+            rated = re.rate_event(event)
+            success = False
+            status_label = rated.rating_status
+            if rated.rating_status == "RATED":
+                success, msg, tx = bm.debit_account(rated.account_id, rated)
+                status_label = "REJECTED"
+            if not success:
+                error_count += 1
+            elif "Idempotent" in msg:
+                status_label = "EXISTING"
+                skipped_count += 1
+            else:
+                status_label = "RATED"
+                rated_count += 1
+                total_charged_session += rated.total_charge
 
-        success, msg, tx = bm.debit_account(rated.account_id, rated)
-        status_label = "RATED"
-        if "Idempotent" in msg:
-            status_label = "EXISTING"
-            skipped_count += 1
-        elif success:
-            rated_count += 1
-            total_charged_session += rated.total_charge
-        else:
-            status_label = "REJECTED"
-            error_count += 1
-
-        print(printf_fmt % (
-            cdr["id"], cdr["callid"][:18]+"..",
-            cdr["caller"].replace("sip:",""), cdr["callee"].replace("sip:",""),
-            f"{cdr['duration']}s", rated.destination_type,
-            f"{rated.total_charge:.4f} {rated.currency}", status_label
-        ))
+            print(printf_fmt % (
+                cdr["id"], cdr["callid"][:18]+"..",
+                cdr["caller"].replace("sip:",""), cdr["callee"].replace("sip:",""),
+                f"{cdr['duration']}s", f"{leg[:4]} {rated.destination_type}",
+                f"{rated.total_charge:.4f} {rated.currency}", status_label
+            ))
 
     print("-----------------------------------------------------------------------------------------------")
     print(f"Rating Summary: {rated_count} newly rated, {skipped_count} already rated (idempotent), {error_count} rejected.")
@@ -381,8 +400,9 @@ def cmd_simulate_call(args):
         sys.exit(1)
 
     est_amount = 0.50 # Estimate 0.50 credits for session
+    session_id = f"sim-call-{uuid.uuid4().hex[:8]}"  # a session is billed once, so each run needs its own
     print(f"1. Reserving estimated credit: {est_amount:.2f} {acc.currency} on account '{acc.id}'...")
-    success, msg, res = bm.reserve_balance(acc.id, est_amount, "sess-sim-001", "voice")
+    success, msg, res = bm.reserve_balance(acc.id, est_amount, session_id, "voice")
     if not success:
         print(f"✗ Reservation failed: {msg}")
         sys.exit(1)
@@ -390,7 +410,7 @@ def cmd_simulate_call(args):
 
     # 2. Rate Actual Usage
     usage = UsageEvent(
-        id="sim-call-001",
+        id=session_id,
         source="simulation",
         service_type="voice",
         caller_id=acc.id,
