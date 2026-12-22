@@ -339,21 +339,25 @@ echo -e "\n${CYAN}3. CDR Pipeline, Idempotency & Financial Reconciliation${NC}"
 
 # [RATING-16] CDR Ingestion
 INGEST_OUT=$(python3 scripts/rating-engine.py rate-cdrs)
-CDR_COUNT=$(echo "$INGEST_OUT" | grep -oE "Rating Summary: [0-9]+ newly rated, [0-9]+ already rated" || echo "Rating Summary: 0")
-check_pass "[RATING-16] CDR Ingestion" "$CDR_COUNT"
+CDR_COUNT=$(echo "$INGEST_OUT" | grep -oE "Rating Summary: [0-9]+ newly rated, [0-9]+ already rated" || true)
+if echo "$CDR_COUNT" | grep -qE "[1-9]"; then
+    check_pass "[RATING-16] CDR Ingestion" "$CDR_COUNT"
+else
+    check_fail "[RATING-16] CDR Ingestion" "no CDR was rated: ${CDR_COUNT:-$INGEST_OUT}"
+fi
 
 # [RATING-17] CDR Classification (Domestic + Roaming in Rated CDRs)
 CLASS_STATS=$(python3 <<'PY'
 import sqlite3
 con = sqlite3.connect('data/charging.sqlite')
-rows = con.execute("SELECT destination_type, COUNT(*) FROM rated_usage WHERE usage_source = 'kamailio_cdr' GROUP BY destination_type;").fetchall()
+rows = con.execute("SELECT destination_type, COUNT(*) FROM rated_usage WHERE usage_source IN ('kamailio_cdr', 'api') AND service_type = 'voice' AND rating_status = 'RATED' GROUP BY destination_type;").fetchall()
 stats = dict(rows)
 dom = stats.get('domestic', 0)
 roam = stats.get('roaming_vplmn', 0)
 print(f'domestic={dom}:roaming={roam}')
 PY
 )
-if echo "$CLASS_STATS" | grep -q "domestic=" && echo "$CLASS_STATS" | grep -q "roaming="; then
+if echo "$CLASS_STATS" | grep -qE "domestic=[1-9][0-9]*:roaming=[1-9]"; then
     check_pass "[RATING-17] CDR Classification" "both domestic and roaming_vplmn traffic classes rated ($CLASS_STATS)"
 else
     check_fail "[RATING-17] CDR Classification" "missing classification traffic classes: $CLASS_STATS"
@@ -361,7 +365,7 @@ fi
 
 # [RATING-18] CDR Rating Idempotency (Second pass produces 0 newly rated)
 SECOND_PASS=$(python3 scripts/rating-engine.py rate-cdrs)
-if echo "$SECOND_PASS" | grep -q "0 newly rated"; then
+if echo "$SECOND_PASS" | grep -q ": 0 newly rated"; then
     check_pass "[RATING-18] CDR Rating Idempotency" "re-rating produces 0 newly rated, 0 double-debits (idempotent)"
 else
     check_fail "[RATING-18] CDR Rating Idempotency" "idempotency violation on second pass: $SECOND_PASS"

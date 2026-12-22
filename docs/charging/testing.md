@@ -40,8 +40,8 @@ To protect live operator balances from drift or test-induced corruption, `verify
 | `[RATING-13]` | Audit Ledger | Transaction Journal Continuity | Verifies sequential audit trail (`TOPUP`, `RESERVE`, `CHARGE`) |
 | `[RATING-14]` | Integrity | Insufficient Balance Rejection | Rejects debit when balance $< \text{setup}$ (`0.02 LAB` preserved, non-negative) |
 | `[RATING-15]` | Rating Engine | Duration Rounding Policy (`CEIL`) | Tests 1.1s duration rounded up to 2 billable seconds (`0.0900 LAB`) |
-| `[RATING-16]` | Ingestion | Kamailio S-CSCF CDR Ingestion | Discovers and rates all pending CDRs from `kamailio.sqlite` |
-| `[RATING-17]` | Ingestion | CDR Traffic Classification | Asserts both `domestic` and `roaming_vplmn` traffic classes exist |
+| `[RATING-16]` | Ingestion | Kamailio S-CSCF CDR Ingestion | Rates all pending CDRs from `kamailio.sqlite`; fails when there are none |
+| `[RATING-17]` | Ingestion | CDR Traffic Classification | At least one rated call in each of the classes `domestic` and `roaming_vplmn` |
 | `[RATING-18]` | Idempotency | CDR Re-Rating Idempotency | Re-rating produces `0 newly rated`, `0 double-debits` |
 | `[RATING-19]` | Reconciliation | Financial Reconciliation Audit | 100% mathematical consistency across ledger and balances (PASS, 0 anomalies) |
 | `[RATING-20]` | Telemetry | Prometheus Exporter Telemetry | Metric `charging_revenue_total` exposed on port `:9100` |

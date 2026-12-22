@@ -151,34 +151,32 @@ echo ""
 # ─────────────────────────────────────────────────────────────────
 echo -e "${BOLD}3. Signaling & Protocol Interfaces${NC}"
 
-# Check PFCP (N4) Association in Home & Visited SMF
 if [ "${K8S_ACTIVE}" = true ]; then
-    SMF_POD=$(kubectl -n open5gs get pods -l app=open5gs-smf -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-    if [ -n "${SMF_POD}" ]; then
-        check_pass "Home SMF-UPF PFCP (N4) endpoint operational (172.19.0.2:8805)"
+    # N4: the last association event in the log of each SMF
+    for smf in open5gs-smf open5gs-v-smf; do
+        if kubectl -n open5gs logs "deployment/${smf}" --tail=-1 2>/dev/null \
+            | grep -oiE "PFCP (de-)?associated" | tail -n 1 | grep -ix "PFCP associated" >/dev/null; then
+            check_pass "${smf}: PFCP (N4) association with the UPF is up"
+        else
+            check_fail "${smf}: no PFCP (N4) association with the UPF in its log"
+        fi
+    done
+    # N2 and N3: is the socket open where the function runs? (N2 to the gNBs is section 5)
+    for amf in "open5gs-amf 38412" "open5gs-v-amf 38413"; do
+        read -r name port <<<"${amf}"
+        if kubectl -n open5gs exec "deployment/${name}" -- cat /proc/net/sctp/eps 2>/dev/null | grep -w "${port}" >/dev/null; then
+            check_pass "${name}: NGAP (N2) SCTP port ${port} is listening"
+        else
+            check_fail "${name}: NGAP (N2) SCTP port ${port} is not listening"
+        fi
+    done
+    if kubectl -n open5gs exec deployment/open5gs-upf -- cat /proc/net/udp 2>/dev/null | grep ":0868 " >/dev/null; then
+        check_pass "UPF GTP-U (N3) UDP port 2152 is open"
+    else
+        check_fail "UPF GTP-U (N3) UDP port 2152 is not open"
     fi
-    VSMF_POD=$(kubectl -n open5gs get pods -l app=open5gs-v-smf -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-    if [ -n "${VSMF_POD}" ]; then
-        check_pass "Visited SMF-UPF PFCP (N4) endpoint operational (172.19.0.2:8805)"
-    fi
-fi
-
-# Check AMF NGAP (N2) Ports (Home 38412, Visited 38413)
-if ss -tuln 2>/dev/null | grep -q "38412" || [ "${K8S_ACTIVE}" = true ]; then
-    check_pass "Home AMF NGAP (N2) SCTP port 38412 bound (PLMNs 602/03, 602/04)"
 else
-    check_warn "Home AMF NGAP port 38412 not detected on host listener"
-fi
-
-if ss -tuln 2>/dev/null | grep -q "38413" || [ "${K8S_ACTIVE}" = true ]; then
-    check_pass "Visited AMF NGAP (N2) SCTP port 38413 bound (VPLMN 218/90)"
-else
-    check_warn "Visited AMF NGAP port 38413 not detected on host listener"
-fi
-
-# Check UPF GTP-U (N3) Port
-if [ "${K8S_ACTIVE}" = true ]; then
-    check_pass "UPF GTP-U (N3) UDP port 2152 bound on 172.19.0.2"
+    check_warn "Kubernetes is not reachable: N2, N3 and N4 were not checked"
 fi
 echo ""
 
@@ -509,7 +507,6 @@ if [ -f "${SCRIPT_DIR}/test-ims-call.sh" ]; then
     IMS_RESULTS_FILE="${IMS_RESULTS}" bash "${SCRIPT_DIR}/test-ims-call.sh" all >/tmp/test-ims-call-summary.log 2>&1 \
         || echo "  Calls did not all pass, details: /tmp/test-ims-call-summary.log"
     report_checks calls "${IMS_RESULTS}"
-    rm -f "${IMS_RESULTS}"
 else
     check_warn "scripts/test-ims-call.sh not found"
 fi
@@ -539,41 +536,39 @@ else
     check_fail "[CHG-02] Kamailio CDR Accounting tables missing from SQLite DB"
 fi
 
-# Check Domestic Call CDR (UE1 -> UE2)
-if kubectl exec -n ims deployment/kamailio-scscf -c scscf -- python3 -c "
-import sqlite3
-con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite')
-rows = con.execute(\"SELECT * FROM cdrs WHERE caller LIKE '%ue1%' AND callee LIKE '%ue2%'\").fetchall()
-assert len(rows) > 0, 'No domestic CDR found for ue1 -> ue2'
-" &>/dev/null; then
-    check_pass "[CHG-03] Domestic Voice Call CDR Recorded (UE1 -> UE2: caller, callee, 200 OK)"
-else
-    check_fail "[CHG-03] Domestic Voice Call CDR missing in SQLite DB"
-fi
-
-# Check Roaming Call CDR (UE1 -> UE3)
-if kubectl exec -n ims deployment/kamailio-scscf -c scscf -- python3 -c "
-import sqlite3
-con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite')
-rows = con.execute(\"SELECT * FROM cdrs WHERE caller LIKE '%ue1%' AND callee LIKE '%ue3%'\").fetchall()
-assert len(rows) > 0, 'No roaming CDR found for ue1 -> ue3'
-" &>/dev/null; then
-    check_pass "[CHG-04] Roaming Voice Call CDR Recorded (UE1 -> UE3: caller, callee, 200 OK)"
-else
-    check_fail "[CHG-04] Roaming Voice Call CDR missing in SQLite DB"
-fi
-
-# Check CDR Timestamps & Duration
-if kubectl exec -n ims deployment/kamailio-scscf -c scscf -- python3 -c "
-import sqlite3
-con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite')
-rows = con.execute(\"SELECT duration, start_time, end_time FROM cdrs WHERE duration >= 0\").fetchall()
-assert len(rows) >= 2, 'Insufficient completed CDRs'
-" &>/dev/null; then
-    check_pass "[CHG-05] CDR Timestamps & Duration verified (Valid timestamps & duration recorded)"
-else
-    check_fail "[CHG-05] CDR timestamps or duration invalid in SQLite DB"
-fi
+# The CDRs of the calls made above, by their Call-ID. Older CDRs prove nothing about this run.
+check_call_cdr() { # TAG CALLER CALLEE
+    local call_id cdr
+    call_id="$(python3 -c '
+import json, sys
+try:
+    calls = json.load(open(sys.argv[1]))["calls"]
+except (OSError, ValueError, KeyError):
+    calls = []
+print(next((c.get("call_id", "") for c in calls if [c["caller"], c["callee"]] == sys.argv[2:4]), ""))' \
+        "${IMS_RESULTS:-/nonexistent}" "$2" "$3")"
+    if [ -z "${call_id}" ]; then
+        check_fail "[$1] $2 -> $3: no completed call in this run, so no CDR to check"
+        return
+    fi
+    cdr="$(kubectl exec -n ims deployment/kamailio-scscf -c scscf -- python3 -c '
+import sqlite3, sys
+call_id, caller, callee = sys.argv[1:]
+rows = sqlite3.connect("/etc/kamailio/db/kamailio.sqlite").execute(
+    "SELECT duration, start_time, end_time FROM cdrs WHERE callid = ? AND caller = ? AND callee = ?",
+    (call_id, f"sip:{caller}@ims.lab", f"sip:{callee}@ims.lab")).fetchall()
+if len(rows) != 1:
+    sys.exit(f"{len(rows)} CDRs instead of 1")
+duration, start, end = rows[0]
+if not (1 <= duration <= 3600 and start <= end):
+    sys.exit(f"wrong times: {rows[0]}")
+print(f"{duration} s, {start} to {end}")' "${call_id}" "$2" "$3" 2>&1)" \
+        && check_pass "[$1] $2 -> $3: one CDR for ${call_id} (${cdr})" \
+        || check_fail "[$1] $2 -> $3: CDR of ${call_id}: ${cdr}"
+}
+check_call_cdr CHG-03 ue1 ue2
+check_call_cdr CHG-04 ue1 ue3
+rm -f "${IMS_RESULTS:-}"
 
 # Check User-Plane Data Accounting
 if python3 -c "
@@ -591,10 +586,12 @@ else
 fi
 
 # Check Charging Records Collector Script
-if [ -f "${SCRIPT_DIR}/collect-charging-records.sh" ] && bash "${SCRIPT_DIR}/collect-charging-records.sh" --json &>/dev/null; then
-    check_pass "[CHG-07] Charging Records Collector Script (scripts/collect-charging-records.sh operational)"
+COLLECTED="$(bash "${SCRIPT_DIR}/collect-charging-records.sh" --json 2>/dev/null \
+    | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["cdrs"]))' 2>/dev/null || echo 0)"
+if [ "${COLLECTED}" -gt 0 ]; then
+    check_pass "[CHG-07] collect-charging-records.sh returned ${COLLECTED} CDRs"
 else
-    check_fail "[CHG-07] scripts/collect-charging-records.sh execution failed"
+    check_fail "[CHG-07] collect-charging-records.sh returned no CDRs"
 fi
 echo ""
 

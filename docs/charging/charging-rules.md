@@ -59,6 +59,22 @@ two cannot collide.
   reservation.
 - Reconciliation reports `FAIL` when a leg has more than one charge.
 
+### Charge events and `rate-cdrs`
+
+A call is reported by the call script as charge events, and `rate-cdrs` can bill the CDRs of
+the S-CSCF later. The Python service and `rate-cdrs` share one database, so `rate-cdrs` skips
+every leg that an event has already billed. Do not send an event for a call after `rate-cdrs`
+has billed it: events know only the Call-ID, not the CDR. The Erlang service has its own ledger;
+use either its events or `rate-cdrs` as your bill, not the sum of both.
+
+## Requests
+
+- A field that is `null` counts as missing. An empty text is an error.
+- Quantities and amounts are numbers, or text holding a plain decimal, up to 10^15.
+- An account is found by its id, IMSI, MSISDN, SIP URI (`sip:ue1@ims.lab` or
+  `sip:<IMSI>@ims.lab`) or short name (`ue1`, `1`).
+- Money is rounded half up to 4 decimals.
+
 ## Reservations expire
 
 A hold lasts one hour. After that it is released to the available balance and `consume`
