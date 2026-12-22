@@ -1,9 +1,9 @@
 #!/bin/bash
-# Usage: bash tests/fake_lab/mongo.sh podman|docker
+# Usage: bash tests/fake_lab/mongo.sh podman|docker backup|lost-secret
 # Moves a MongoDB without authentication to one with it, using the real mongo-lib.sh and
 # backup-lab.sh. "kubectl" is replaced by a shim that talks to a container without network.
 set -eu
-runtime="$1"; name="allo-mongo-test-$$"
+runtime="$1"; scenario="$2"; name="allo-mongo-test-$$"
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"; mkdir "$work/bin"
 trap '"$runtime" rm -f "$name" >/dev/null 2>&1; "$runtime" volume rm "$name" >/dev/null 2>&1; rm -rf "$work"' EXIT
@@ -37,7 +37,9 @@ check() { if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAILED: $1 (got '$2
 start --bind_ip_all                                     # a cluster from before authentication
 mongo_eval 'const s=db.getSiblingDB("open5gs").subscribers; for (const i of [1,2,3]) s.insertOne({imsi:"60203000000000"+i, note:"mine"})' >/dev/null
 check "old cluster is readable" "$(count)" 3
-bash scripts/backup-lab.sh backup "$work/old" >/dev/null; check "old cluster can be backed up" $? 0
+if [ "$scenario" = backup ]; then
+    bash scripts/backup-lab.sh backup "$work/old" >/dev/null; check "old cluster can be backed up" $? 0
+fi
 
 mongo_ensure_secret                                     # what start-lab.sh does
 cp "$work/secret" "$work/secret.first"; mongo_ensure_secret
@@ -45,21 +47,23 @@ check "the Secret is created once" "$(cmp "$work/secret" "$work/secret.first" &&
 start --auth --bind_ip_all
 mongo_ensure_users; mongo_ensure_users
 check "subscribers are still there" "$(count)" 3
-check "no access without a login" "$("$runtime" exec "$name" mongosh --quiet open5gs --eval 'try{db.subscribers.countDocuments()}catch(e){"denied"}')" denied
-check "open5gs can ping, read and write" "$(as_open5gs 'db.getSiblingDB("admin").runCommand({ping:1}).ok; db.subscribers.updateOne({imsi:"602030000000001"},{$set:{sqn:5}}).modifiedCount')" 1
-check "open5gs is not an administrator" "$(as_open5gs 'try{db.getSiblingDB("admin").getUsers().users.length}catch(e){"denied"}')" denied
+if [ "$scenario" = backup ]; then
+    check "no access without a login" "$("$runtime" exec "$name" mongosh --quiet open5gs --eval 'try{db.subscribers.countDocuments()}catch(e){"denied"}')" denied
+    check "open5gs can ping, read and write" "$(as_open5gs 'db.getSiblingDB("admin").runCommand({ping:1}).ok; db.subscribers.updateOne({imsi:"602030000000001"},{$set:{sqn:5}}).modifiedCount')" 1
+    check "open5gs is not an administrator" "$(as_open5gs 'try{db.getSiblingDB("admin").getUsers().users.length}catch(e){"denied"}')" denied
 
-bash scripts/backup-lab.sh backup "$work/new" >/dev/null; check "backup with a login" $? 0
-mongo_eval 'db.getSiblingDB("open5gs").subscribers.deleteOne({imsi:"602030000000002"}).deletedCount' >/dev/null
-bash scripts/backup-lab.sh restore-mongo "$work/new" --yes >/dev/null 2>&1 || true
-check "restore puts the missing subscriber back" "$(count)" 3
-
-rm "$work/secret"; mongo_ensure_secret                  # the Secret was lost: docs/OPERATIONS.md
-start --auth --bind_ip_all
-MONGO_WAIT_TRIES=1 mongo_ensure_users 2>/dev/null && { echo "FAILED: a new Secret must not open old data"; exit 1; }
-start --bind_ip_all
-"$runtime" exec "$name" mongosh --quiet --eval 'db.getSiblingDB("admin").dropUser("root"); db.getSiblingDB("open5gs").dropUser("open5gs")' >/dev/null
-start --auth --bind_ip_all
-mongo_ensure_users
-check "recovered from a lost Secret" "$(count)" 3
+    bash scripts/backup-lab.sh backup "$work/new" >/dev/null; check "backup with a login" $? 0
+    mongo_eval 'db.getSiblingDB("open5gs").subscribers.deleteOne({imsi:"602030000000002"}).deletedCount' >/dev/null
+    bash scripts/backup-lab.sh restore-mongo "$work/new" --yes >/dev/null 2>&1 || true
+    check "restore puts the missing subscriber back" "$(count)" 3
+else
+    rm "$work/secret"; mongo_ensure_secret                  # the Secret was lost: docs/OPERATIONS.md
+    start --auth --bind_ip_all
+    MONGO_WAIT_TRIES=1 mongo_ensure_users 2>/dev/null && { echo "FAILED: a new Secret must not open old data"; exit 1; }
+    start --bind_ip_all
+    "$runtime" exec "$name" mongosh --quiet --eval 'db.getSiblingDB("admin").dropUser("root"); db.getSiblingDB("open5gs").dropUser("open5gs")' >/dev/null
+    start --auth --bind_ip_all
+    mongo_ensure_users
+    check "recovered from a lost Secret" "$(count)" 3
+fi
 echo "ALL OK"

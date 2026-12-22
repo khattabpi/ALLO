@@ -1,9 +1,7 @@
-"""Tests for the isolation of the core: UPF subscriber firewall, NetworkPolicies, MongoDB
-authentication, SIP passwords, CDRs of repeated BYEs, and restarts on config changes."""
+"""Tests for the isolation of the core: UPF subscriber firewall, NetworkPolicies, SIP passwords, CDRs of repeated BYEs, and restarts on config changes."""
 import glob
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -165,25 +163,6 @@ class SubscriberDatabaseTests(unittest.TestCase):
         cfg = self.config["scscf.cfg"]
         self.assertLess(cfg.index('is_method("BYE") && t_check_trans()'), cfg.index("INSERT INTO cdrs"))
         self.assertIn('is_method("BYE") && is_known_dlg() && $dlg_var(start_ts) != $null', cfg)
-
-
-def container_runtime():
-    for runtime in ("podman", "docker"):
-        if shutil.which(runtime) and subprocess.run([runtime, "image", "inspect", "docker.io/library/mongo:8.0"],
-                                                    capture_output=True).returncode == 0:
-            return runtime
-    return None
-
-
-@unittest.skipUnless(container_runtime(), "the image docker.io/library/mongo:8.0 is not present")
-class MongoAuthenticationTests(unittest.TestCase):
-    """scripts/mongo-lib.sh and backup-lab.sh against a real MongoDB in a container without network."""
-
-    def test_migration_of_existing_data(self):
-        run = subprocess.run(["bash", "tests/fake_lab/mongo.sh", container_runtime()], cwd=ROOT,
-                             capture_output=True, text=True, timeout=170)
-        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
-        self.assertIn("ALL OK", run.stdout)
 
 
 if __name__ == "__main__":
