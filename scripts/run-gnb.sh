@@ -30,7 +30,6 @@ GNB_VISITED_CONFIG="${REPO_ROOT}/configs/ueransim/open5gs-gnb-visited.yaml"
 GNB_HOME2_CONFIG="${REPO_ROOT}/configs/ueransim/open5gs-gnb-home2.yaml"
 
 GNB_BIN="${REPO_ROOT}/UERANSIM/build/nr-gnb"
-[ ! -x "${GNB_BIN}" ] && [ -x "/home/abdulrhamn/core/UERANSIM/build/nr-gnb" ] && GNB_BIN="/home/abdulrhamn/core/UERANSIM/build/nr-gnb"
 
 LOG_HOME="/tmp/ueransim-gnb-home.log"
 LOG_VISITED="/tmp/ueransim-gnb-visited.log"
