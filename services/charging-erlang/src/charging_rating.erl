@@ -11,30 +11,30 @@
 
 -export([
     classify_destination/2,
+    is_roaming/1,
     match_tariff/5,
     calculate_charge/2,
     rate_usage/6
 ]).
 
 %%--------------------------------------------------------------------
-%% @doc Classifies destination as <<"domestic">> or <<"roaming_vplmn">>
-%% based on subscriber account attributes and callee/destination hints.
+%% @doc A subscriber roams when served by a network other than the home one.
+%%--------------------------------------------------------------------
+-spec is_roaming(#account{}) -> boolean().
+is_roaming(#account{plmn = HPLMN, serving_plmn = VPLMN}) ->
+    is_binary(VPLMN) andalso VPLMN =/= <<>> andalso VPLMN =/= HPLMN.
+
+%%--------------------------------------------------------------------
+%% @doc Price class of a charge: <<"domestic">> or <<"roaming_vplmn">>.
+%% It depends on where the paying subscriber is, never on the other party. The
+%% <<"roaming_vplmn">> hint lets a quote ask what a home subscriber would pay abroad.
 %%--------------------------------------------------------------------
 -spec classify_destination(#account{}, binary() | undefined) -> binary().
-classify_destination(#account{plmn = HPLMN, serving_plmn = VPLMN}, _DestHint) 
-  when is_binary(VPLMN), VPLMN =/= undefined, VPLMN =/= <<>>, VPLMN =/= HPLMN ->
-    <<"roaming_vplmn">>;
-classify_destination(_Account, <<"roaming_vplmn">>) ->
-    <<"roaming_vplmn">>;
-classify_destination(_Account, <<"domestic">>) ->
-    <<"domestic">>;
-classify_destination(_Account, Callee) when is_binary(Callee) ->
-    case binary:match(Callee, [<<"ue3">>, <<"21890">>]) of
-        nomatch -> <<"domestic">>;
-        _ -> <<"roaming_vplmn">>
-    end;
-classify_destination(_Account, _) ->
-    <<"domestic">>.
+classify_destination(Account, DestHint) ->
+    case is_roaming(Account) orelse DestHint =:= <<"roaming_vplmn">> of
+        true -> <<"roaming_vplmn">>;
+        false -> <<"domestic">>
+    end.
 
 %%--------------------------------------------------------------------
 %% @doc Finds the best matching tariff rule from a list of #tariff{} records.
@@ -76,9 +76,12 @@ tariff_score(T, Dest, DNN) ->
 %% BillableUnits = ceil(max(Units, MinUnits) / Granularity) * Granularity
 %% UsageCharge = BillableUnits * (UnitRate / UnitSize)
 %% TotalCharge = SetupCharge + UsageCharge
+%% Unanswered or zero-length usage is free, setup charge included.
 %%--------------------------------------------------------------------
 -spec calculate_charge(number(), #tariff{}) -> 
     {ok, BillableUnits :: integer(), SetupCharge :: float(), UsageCharge :: float(), TotalCharge :: float()}.
+calculate_charge(Units, #tariff{}) when Units == 0 ->
+    {ok, 0, 0.0, 0.0, 0.0};
 calculate_charge(Units, #tariff{} = T) ->
     MinUnits = max(to_float(Units), to_float(T#tariff.min_units)),
     Granularity = to_float(T#tariff.granularity_units),

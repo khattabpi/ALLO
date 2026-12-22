@@ -195,7 +195,7 @@ handle_request(<<"POST">>, <<"/v1/charging/reserve">>, Req0) ->
             {_, undefined, _} -> reply_error(400, <<"Missing required field: session_id">>, Req);
             {_, _, undefined} -> reply_error(400, <<"Missing required field: estimated_amount">>, Req);
             _ ->
-                case charging_server:reserve(AccountId, SessionId, ServiceType, EstAmount) of
+                case with_leg(SessionId, Body, fun(Key) -> charging_server:reserve(AccountId, Key, ServiceType, EstAmount) end) of
                     {ok, Res} ->
                         reply_json(200, Res, Req);
                     {error, insufficient_balance} ->
@@ -203,7 +203,7 @@ handle_request(<<"POST">>, <<"/v1/charging/reserve">>, Req0) ->
                     {error, account_not_found} ->
                         reply_error(404, <<"Account not found">>, Req);
                     {error, duplicate_session_id} ->
-                        reply_error(409, <<"Duplicate active session reservation">>, Req);
+                        reply_error(409, <<"Duplicate session reservation">>, Req);
                     {error, Reason} ->
                         reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Reservation failed: ~p", [Reason])), Req)
                 end
@@ -224,7 +224,7 @@ handle_request(<<"POST">>, <<"/v1/charging/consume">>, Req0) ->
             {_, undefined, _} -> reply_error(400, <<"Missing required field: session_id">>, Req);
             {_, _, undefined} -> reply_error(400, <<"Missing required field: actual_charge">>, Req);
             _ ->
-                case charging_server:consume(AccountId, SessionId, ActualCharge) of
+                case with_leg(SessionId, Body, fun(Key) -> charging_server:consume(AccountId, Key, ActualCharge) end) of
                     {ok, Result} ->
                         reply_json(200, Result, Req);
                     {error, reservation_not_found} ->
@@ -249,7 +249,7 @@ handle_request(<<"POST">>, <<"/v1/charging/refund">>, Req0) ->
             {undefined, _} -> reply_error(400, <<"Missing required field: account_id">>, Req);
             {_, undefined} -> reply_error(400, <<"Missing required field: session_id">>, Req);
             _ ->
-                case charging_server:refund(AccountId, SessionId) of
+                case with_leg(SessionId, Body, fun(Key) -> charging_server:refund(AccountId, Key) end) of
                     {ok, Result} ->
                         reply_json(200, Result, Req);
                     {error, reservation_not_found} ->
@@ -280,9 +280,11 @@ handle_request(<<"POST">>, <<"/v1/accounts/", Rest/binary>>, Req0) ->
             with_json_body(Req0, fun(Body, Req) ->
                 Amount = maps:get(<<"amount">>, Body, undefined),
                 Description = maps:get(<<"description">>, Body, <<"Manual Account Topup">>),
-                ReferenceId = maps:get(<<"reference_id">>, Body, 
-                              maps:get(<<"idempotency_key">>, Body, 
-                              maps:get(<<"ref_id">>, Body, undefined))),
+                References = [maps:get(K, Body, undefined) || K <- [<<"reference_id">>, <<"idempotency_key">>, <<"ref_id">>]],
+                ReferenceId = case [R || R <- References, R =/= undefined, R =/= null, R =/= <<>>] of
+                    [First | _] -> First;
+                    [] -> undefined
+                end,
                 case Amount of
                     undefined ->
                         reply_error(400, <<"Missing required field: amount">>, Req);
@@ -337,6 +339,19 @@ handle_charge_call_request(Req0) ->
         end
     end).
 
+%% Runs a reservation call on the key of the requested leg, and answers with the
+%% session id and leg the client sent instead of that internal key.
+with_leg(SessionId, Body, Fun) ->
+    Leg = maps:get(<<"leg">>, Body, <<"originating">>),
+    case charging_server:leg_key(SessionId, Leg) of
+        {error, Reason} -> {error, Reason};
+        {ok, Key} ->
+            case Fun(Key) of
+                {ok, Result} -> {ok, Result#{<<"session_id">> => SessionId, <<"leg">> => Leg}};
+                Error -> Error
+            end
+    end.
+
 with_json_body(Req0, Fun) ->
     case cowboy_req:has_body(Req0) of
         false ->
@@ -355,8 +370,15 @@ with_json_body(Req0, Fun) ->
     end.
 
 %% internal_error means charging_server caught an unexpected exception for this
-%% request (state was preserved); everything else is a client-side input error.
+%% request (state was preserved); everything unlisted is a client-side input error.
 error_status(internal_error) -> 500;
+error_status(account_not_found) -> 404;
+error_status(account_mismatch) -> 403;
+error_status(account_not_active) -> 403;
+error_status(already_charged) -> 409;
+error_status(reservation_already_consumed) -> 409;
+error_status(reservation_already_released) -> 409;
+error_status(reservation_expired) -> 409;
 error_status(_) -> 400.
 
 reply_json(Status, MapData, Req) ->

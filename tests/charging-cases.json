@@ -1,0 +1,159 @@
+[
+  {"name": "domestic call: caller pays, recipient at home pays nothing", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "a", "caller": "sip:ue1@ims.lab", "callee": "sip:ue2@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "CHARGED", "account_id": "acc-ue1", "leg": "originating", "total_charge": 0.25, "tariff_id": "tariff-domestic-voice", "destination_type": "domestic"}},
+    {"post": "/v1/charging/events", "body": {"session_id": "a", "leg": "terminating", "caller": "sip:ue1@ims.lab", "callee": "sip:ue2@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "NOT_CHARGED", "account_id": "acc-ue2", "total_charge": 0}},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 49.75, "balance_consumed": 0.25}},
+    {"get": "/v1/accounts/acc-ue2/balance", "status": 200, "expect": {"balance_available": 25, "balance_consumed": 0}},
+    {"get": "/v1/reconciliation", "status": 200, "expect": {"status": "PASS", "anomalies_count": 0}}]},
+
+  {"name": "home caller to roaming subscriber: two legs, two payers, each billed once", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "b", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "CHARGED", "account_id": "acc-ue1", "total_charge": 0.25, "tariff_id": "tariff-domestic-voice"}},
+    {"post": "/v1/charging/events", "body": {"session_id": "b", "leg": "terminating", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "CHARGED", "session_id": "b", "account_id": "acc-ue3", "leg": "terminating", "total_charge": 0.5, "tariff_id": "tariff-premium-roaming-voice", "destination_type": "roaming_vplmn"}},
+    {"post": "/v1/charging/events", "body": {"session_id": "b", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "EXISTING", "account_id": "acc-ue1", "total_charge": 0.25}},
+    {"post": "/v1/charging/events", "body": {"session_id": "b", "account_id": "acc-ue3", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "EXISTING", "account_id": "acc-ue3", "total_charge": 0.5}},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 49.75}},
+    {"get": "/v1/accounts/acc-ue3/balance", "status": 200, "expect": {"balance_available": 29.5}},
+    {"get": "/v1/reconciliation", "status": 200, "expect": {"status": "PASS"}}]},
+
+  {"name": "roaming caller pays the roaming rate, recipient at home pays nothing", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "c", "caller": "sip:ue3@ims.lab", "callee": "sip:ue1@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "CHARGED", "account_id": "acc-ue3", "total_charge": 0.5}},
+    {"post": "/v1/charging/events", "body": {"session_id": "c", "account_id": "acc-ue1", "caller": "sip:ue3@ims.lab", "callee": "sip:ue1@ims.lab", "duration": 10},
+     "status": 200, "expect": {"status": "NOT_CHARGED", "account_id": "acc-ue1", "total_charge": 0}}]},
+
+  {"name": "zero-second call costs nothing on either leg", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "d", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 0},
+     "status": 200, "expect": {"status": "NOT_CHARGED", "total_charge": 0}},
+    {"post": "/v1/charging/events", "body": {"session_id": "d", "leg": "terminating", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 0},
+     "status": 200, "expect": {"status": "NOT_CHARGED", "total_charge": 0}},
+    {"post": "/v1/rating/quote", "body": {"account_id": "acc-ue1", "duration": 0}, "status": 200, "expect": {"total_charge": 0, "setup_charge": 0}},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 50}},
+    {"get": "/v1/accounts/acc-ue3/balance", "status": 200, "expect": {"balance_available": 30}}]},
+
+  {"name": "an incoming charge stored under the plain session id by an older version is not repeated", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "old", "account_id": "acc-ue3", "duration": 10}, "status": 200, "expect": {"total_charge": 0.5}},
+    {"post": "/v1/charging/events", "body": {"session_id": "old", "leg": "terminating", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 200, "expect": {"status": "EXISTING", "account_id": "acc-ue3"}},
+    {"get": "/v1/accounts/acc-ue3/balance", "status": 200, "expect": {"balance_available": 29.5}}]},
+
+  {"name": "started seconds are rounded up", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "d2", "account_id": "acc-ue1", "duration": 1.1}, "status": 200, "expect": {"total_charge": 0.09}}]},
+
+  {"name": "a destination in the event does not change the price class", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "d3", "account_id": "acc-ue1", "destination": "roaming_vplmn", "duration": 10}, "status": 200, "expect": {"total_charge": 0.25}},
+    {"post": "/v1/rating/quote", "body": {"account_id": "acc-ue1", "destination": "roaming_vplmn", "duration": 10}, "status": 200, "expect": {"total_charge": 0.95}},
+    {"post": "/v1/rating/quote", "body": {"account_id": "acc-ue1", "destination": "sip:ue3@ims.lab", "duration": 10}, "status": 200, "expect": {"total_charge": 0.25}}]},
+
+  {"name": "unknown caller is rejected and nobody is charged", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "e", "caller": "sip:stranger@ims.lab", "callee": "sip:ue2@ims.lab", "duration": 10}, "status": 404},
+    {"post": "/v1/charging/events", "body": {"session_id": "e", "caller": "sip:ue30@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 404},
+    {"post": "/v1/charging/events", "body": {"session_id": "e", "leg": "terminating", "caller": "sip:stranger@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 404},
+    {"post": "/v1/charging/events", "body": {"session_id": "e", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 404},
+    {"get": "/v1/accounts/acc-ue2/balance", "status": 200, "expect": {"balance_available": 25}},
+    {"get": "/v1/accounts/acc-ue3/balance", "status": 200, "expect": {"balance_available": 30}}]},
+
+  {"name": "the payer must be a party of the call", "steps": [
+    {"post": "/v1/charging/events", "body": {"session_id": "f", "account_id": "acc-ue2", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 403},
+    {"post": "/v1/charging/events", "body": {"session_id": "f", "leg": "terminating", "account_id": "acc-ue1", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 403},
+    {"post": "/v1/charging/events", "body": {"session_id": "f", "leg": "sideways", "account_id": "acc-ue1", "duration": 10}, "status": 400},
+    {"post": "/v1/charging/events", "body": {"session_id": "f#terminating", "account_id": "acc-ue1", "duration": 10}, "status": 400},
+    {"get": "/v1/accounts/acc-ue2/balance", "status": 200, "expect": {"balance_available": 25}}]},
+
+  {"name": "reserve + event + consume bills once", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "g", "estimated_amount": 1}, "status": 200, "expect": {"status": "ACTIVE"}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "g", "duration": 10}, "status": 200, "expect": {"status": "CHARGED", "total_charge": 0.25, "available_balance": 49.75}},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue1", "session_id": "g", "actual_charge": 0.25}, "status": 409},
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "g", "estimated_amount": 1}, "status": 409},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 49.75, "balance_reserved": 0, "balance_consumed": 0.25}},
+    {"get": "/v1/reconciliation", "status": 200, "expect": {"status": "PASS"}}]},
+
+  {"name": "reserve + consume + event bills once", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": 4711, "estimated_amount": 1}, "status": 200},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue1", "session_id": "4711", "actual_charge": 0.25}, "status": 200, "expect": {"status": "CONSUMED"}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "4711", "duration": 10}, "status": 200, "expect": {"status": "EXISTING", "total_charge": 0.25}},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 49.75, "balance_reserved": 0, "balance_consumed": 0.25}}]},
+
+  {"name": "a leg charged without a hold cannot be reserved and billed again", "steps": [
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "h", "duration": 10}, "status": 200},
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "h", "estimated_amount": 1}, "status": 409}]},
+
+  {"name": "both legs can be held at the same time", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "i", "estimated_amount": 1}, "status": 200, "expect": {"session_id": "i"}},
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue3", "session_id": "i", "leg": "terminating", "estimated_amount": 2}, "status": 200, "expect": {"session_id": "i", "leg": "terminating"}},
+    {"post": "/v1/charging/events", "body": {"session_id": "i", "leg": "terminating", "caller": "sip:ue1@ims.lab", "callee": "sip:ue3@ims.lab", "duration": 10}, "status": 200, "expect": {"total_charge": 0.5}},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue1", "session_id": "i", "actual_charge": 0.25}, "status": 200},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 49.75, "balance_reserved": 0}},
+    {"get": "/v1/accounts/acc-ue3/balance", "status": 200, "expect": {"balance_available": 29.5, "balance_reserved": 0}},
+    {"get": "/v1/reconciliation", "status": 200, "expect": {"status": "PASS"}}]},
+
+  {"name": "a hold can pay a charge larger than the remaining balance", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue2", "session_id": "j", "estimated_amount": 25}, "status": 200},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue2", "session_id": "j", "duration": 10}, "status": 200, "expect": {"available_balance": 24.75}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue2", "session_id": "j2", "duration": 5000}, "status": 402}]},
+
+  {"name": "an unanswered call releases its hold", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "k", "estimated_amount": 1}, "status": 200},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "k", "duration": 0}, "status": 200, "expect": {"status": "NOT_CHARGED"}},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 50, "balance_reserved": 0}},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue1", "session_id": "k", "actual_charge": 1}, "status": 409}]},
+
+  {"name": "another account cannot settle or release a hold", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "l", "estimated_amount": 2}, "status": 200},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue2", "session_id": "l", "actual_charge": 2}, "status": 403},
+    {"post": "/v1/charging/refund", "body": {"account_id": "acc-ue2", "session_id": "l"}, "status": 403},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue2", "session_id": "l", "duration": 10}, "status": 403},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-nope", "session_id": "l", "actual_charge": 2}, "status": 404},
+    {"post": "/v1/charging/consume", "body": {"session_id": "l", "actual_charge": 2}, "status": 400},
+    {"post": "/v1/charging/refund", "body": {"session_id": "l"}, "status": 400},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 48, "balance_reserved": 2}},
+    {"post": "/v1/charging/refund", "body": {"account_id": "acc-ue1", "session_id": "l"}, "status": 200, "expect": {"status": "RELEASED"}},
+    {"post": "/v1/charging/refund", "body": {"account_id": "acc-ue1", "session_id": "l"}, "status": 409},
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "l", "estimated_amount": 2}, "status": 200}]},
+
+  {"name": "an inactive account cannot reserve or be charged, but its open hold settles", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue2", "session_id": "m", "estimated_amount": 1}, "status": 200},
+    {"set_status": {"acc-ue2": "SUSPENDED"}},
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue2", "session_id": "m2", "estimated_amount": 1}, "status": 403},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue2", "session_id": "m2", "duration": 10}, "status": 403},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue2", "session_id": "m", "duration": 10}, "status": 200, "expect": {"status": "CHARGED"}},
+    {"get": "/v1/accounts/acc-ue2/balance", "status": 200, "expect": {"balance_available": 24.75, "balance_reserved": 0}}]},
+
+  {"name": "an old hold expires, and the usage can still be billed once", "steps": [
+    {"post": "/v1/charging/reserve", "body": {"account_id": "acc-ue1", "session_id": "n", "estimated_amount": 5}, "status": 200},
+    {"expire_holds": true},
+    {"get": "/v1/accounts/acc-ue1/balance", "status": 200, "expect": {"balance_available": 50, "balance_reserved": 0}},
+    {"post": "/v1/charging/consume", "body": {"account_id": "acc-ue1", "session_id": "n", "actual_charge": 0.25}, "status": 409},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "n", "duration": 10}, "status": 200, "expect": {"status": "CHARGED"}},
+    {"get": "/v1/reconciliation", "status": 200, "expect": {"status": "PASS", "total_reserved": 0}}]},
+
+  {"name": "numeric and text top-up references are the same reference", "steps": [
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": 12345}, "status": 200, "expect": {"balance_available": 30}},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": 12345}, "status": 200, "expect": {"balance_available": 30}},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": "12345"}, "status": 200, "expect": {"balance_available": 30}},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": null, "idempotency_key": 9}, "status": 200, "expect": {"balance_available": 35}},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "idempotency_key": "9"}, "status": 200, "expect": {"balance_available": 35}},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": [1]}, "status": 400},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": 1.5}, "status": 400},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": "init"}, "status": 400},
+    {"post": "/v1/accounts/acc-ue2/topup", "body": {"amount": 5, "reference_id": "initial_seed"}, "status": 400},
+    {"post": "/v1/accounts/acc-ue1/topup", "body": {"amount": 5, "reference_id": 12345}, "status": 200, "expect": {"balance_available": 55}}]},
+
+  {"name": "data events", "steps": [
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "o1", "service_type": "data", "dnn": "internet", "units": 104857600}, "status": 200, "expect": {"status": "CHARGED", "total_charge": 1, "tariff_id": "tariff-domestic-data-internet"}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "o1", "service_type": "data", "dnn": "internet", "units": 104857600}, "status": 200, "expect": {"status": "EXISTING", "total_charge": 1}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue3", "session_id": "o2", "service_type": "data", "dnn": "internet", "units": 10485760}, "status": 200, "expect": {"total_charge": 0.25, "tariff_id": "tariff-premium-roaming-data"}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue3", "session_id": "o3", "service_type": "data", "dnn": "ims", "units": 5000}, "status": 200, "expect": {"status": "CHARGED", "total_charge": 0, "tariff_id": "tariff-premium-roaming-data-ims"}},
+    {"post": "/v1/charging/events", "body": {"account_id": "acc-ue1", "session_id": "o4", "service_type": "data", "units": 5000}, "status": 400},
+    {"post": "/v1/rating/quote", "body": {"account_id": "acc-ue3", "service_type": "data", "dnn": "ims", "units": 5000}, "status": 200, "expect": {"total_charge": 0}},
+    {"post": "/v1/rating/quote", "body": {"account_id": "acc-ue3", "service_type": "fax", "units": 1}, "status": 400}]},
+
+  {"name": "both engines start from the same accounts and tariffs", "steps": [
+    {"get": "/v1/accounts/acc-test-broke/balance", "status": 200, "expect": {"imsi": "602030000000999", "msisdn": "+201000000999", "balance_available": 0.02}},
+    {"get": "/v1/tariffs", "status": 200, "expect": {"count": 9}},
+    {"get": "/v1/accounts", "status": 200, "expect": {"count": 4}}]}
+]

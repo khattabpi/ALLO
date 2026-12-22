@@ -62,7 +62,7 @@
     service_type = <<"voice">> :: binary(),
     reserved_amount = 0.0 :: float(),
     consumed_amount = 0.0 :: float(),
-    status = <<"ACTIVE">> :: binary(), % <<"ACTIVE">>, <<"CONSUMED">>, <<"RELEASED">>
+    status = <<"ACTIVE">> :: binary(), % <<"ACTIVE">>, <<"CONSUMED">>, <<"RELEASED">>, <<"EXPIRED">>
     expires_at = 0 :: integer(),
     created_at :: binary()
 }).
