@@ -1,5 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
+# Every rule here uses a value the default deployment measures (tests/test_exporter_configmap_sync.py
+# checks this). The QoE rules have data for one hour after scripts/measure-kpis.sh has run.
 metadata:
   name: prometheus-alert-rules
   namespace: monitoring
@@ -9,7 +11,7 @@ data:
       - name: telecom_infra_alerts
         rules:
           - alert: Open5gsCorePodsDegraded
-            expr: sum(k8s_infra_pod_ready{namespace="open5gs"}) < 12
+            expr: (sum(k8s_infra_pod_ready{namespace="open5gs"}) or vector(0)) < 12
             for: 5s
             labels:
               severity: critical
@@ -21,7 +23,7 @@ data:
               runbook: "kubectl get pods -n open5gs"
 
           - alert: ImsCorePodsDegraded
-            expr: sum(k8s_infra_pod_ready{namespace="ims"}) < 4
+            expr: (sum(k8s_infra_pod_ready{namespace="ims"}) or vector(0)) < 4
             for: 5s
             labels:
               severity: critical
@@ -65,58 +67,22 @@ data:
               component: prometheus
             annotations:
               summary: "Prometheus self-scrape endpoint is failing"
-              description: "Prometheus server instance cannot scrape its own internal metrics."
+              description: "Prometheus is running but cannot scrape itself. If Prometheus is down it evaluates no rules, so this alert cannot report that."
               runbook: "kubectl logs -n monitoring -l app=prometheus"
 
       - name: telecom_5g_core_alerts
         rules:
-          - alert: Open5gsRegisteredUeDrop
-            expr: open5gs_5gc_registered_ues < 1
+          - alert: Open5gsNfDown
+            expr: open5gs_5gc_nf_status == 0
             for: 10s
             labels:
               severity: critical
               layer: 5gc-control-plane
-              component: amf
+              component: open5gs-5gc
             annotations:
-              summary: "Registered UE count dropped below baseline for PLMN {{ $labels.plmn }}"
-              description: "AMF reports 0 registered UEs in PLMN {{ $labels.plmn }} (role: {{ $labels.role }})."
-              runbook: "sudo bash scripts/run-ue.sh all"
-
-          - alert: Open5gsPduSessionInactive
-            expr: open5gs_5gc_active_pdu_sessions == 0
-            for: 10s
-            labels:
-              severity: critical
-              layer: 5gc-user-plane
-              component: smf-upf
-            annotations:
-              summary: "Active PDU session inactive for {{ $labels.ue_id }} on DNN {{ $labels.dnn }}"
-              description: "Dual PDU session for subscriber {{ $labels.ue_id }} (DNN {{ $labels.dnn }}) has been terminated or failed."
-              runbook: "sudo bash scripts/run-ue.sh all"
-
-          - alert: Open5gsNgapN2Failure
-            expr: open5gs_5gc_ngap_n2_associations == 0
-            for: 10s
-            labels:
-              severity: critical
-              layer: ran-5gc-n2
-              component: gnb-amf
-            annotations:
-              summary: "N2 NGAP association down for {{ $labels.gnb_instance }} -> {{ $labels.target_amf }}"
-              description: "gNodeB instance {{ $labels.gnb_instance }} lost SCTP N2 association to AMF."
-              runbook: "sudo bash scripts/run-gnb.sh all"
-
-          - alert: Open5gsPfcpN4Failure
-            expr: open5gs_5gc_pfcp_n4_status == 0
-            for: 10s
-            labels:
-              severity: critical
-              layer: 5gc-control-plane
-              component: smf-upf
-            annotations:
-              summary: "N4 PFCP control association down for {{ $labels.smf_instance }}"
-              description: "SMF instance {{ $labels.smf_instance }} lost UDP :8805 PFCP session to UPF gateway."
-              runbook: "kubectl logs -n open5gs deploy/open5gs-smf"
+              summary: "5G core function {{ $labels.nf_name }} ({{ $labels.role }}) is down"
+              description: "The deployment of {{ $labels.nf_name }} has no ready replica, or the exporter cannot list deployments."
+              runbook: "kubectl get deploy,pods -n open5gs"
 
       - name: telecom_ims_sip_alerts
         rules:
@@ -235,99 +201,13 @@ data:
       - name: telecom_roaming_alerts
         rules:
           - alert: RoamingUeDetached
-            expr: roaming_ue_attached_status == 0
+            expr: ims_sip_subscriber_reg_status{ue_id="ue3"} == 0
             for: 10s
             labels:
               severity: critical
               layer: roaming-vplmn
-              component: v-amf
+              component: roaming-ue
             annotations:
-              summary: "Roaming UE {{ $labels.ue_id }} (HPLMN: {{ $labels.hplmn }} -> VPLMN: {{ $labels.vplmn }}) detached"
-              description: "UE3 is not attached to Visited AMF 218/90 or 5G-AKA roaming registration failed."
+              summary: "Roaming UE {{ $labels.ue_id }} has no IMS registration"
+              description: "UE3 registers over its roaming PDU session (V-SMF, 218/90). No registration means it is detached, that path is down, or its registration expired."
               runbook: "sudo bash scripts/run-ue.sh 3"
-
-          - alert: RoamingLboUserPlaneDown
-            expr: roaming_lbo_user_plane_status == 0
-            for: 10s
-            labels:
-              severity: critical
-              layer: roaming-vplmn
-              component: v-upf
-            annotations:
-              summary: "Local Breakout (LBO) Visited UPF data path is down"
-              description: "Visited UPF user plane tunnel endpoint unreachable from roaming UE."
-              runbook: "kubectl logs -n open5gs deploy/open5gs-upf"
-
-          - alert: RoamingSuccessRateLow
-            expr: roaming_inter_plmn_success_rate < 99.0
-            for: 10s
-            labels:
-              severity: critical
-              layer: roaming-inter-plmn
-              component: s-cscf
-            annotations:
-              summary: "Inter-PLMN roaming call success rate dropped to {{ $value }}%"
-              description: "International/Inter-PLMN voice call completion rate is below SLA."
-              runbook: "sudo bash scripts/test-ims-call.sh roaming"
-
-      - name: telecom_rating_charging_alerts
-        rules:
-          - alert: ChargingReconciliationFailed
-            expr: charging_reconciliation_failures_total > 0
-            for: 5s
-            labels:
-              severity: critical
-              layer: charging-billing
-              component: rating-engine
-            annotations:
-              summary: "Financial reconciliation audit detected anomalies ({{ $value }})"
-              description: "Mismatch between account balances, transaction journal, and rated usage records."
-              runbook: "python3 scripts/rating-engine.py reconcile"
-
-          - alert: ChargingBalanceIntegrityFailure
-            expr: charging_balance_available_total < 0
-            for: 5s
-            labels:
-              severity: critical
-              layer: charging-billing
-              component: balance-manager
-            annotations:
-              summary: "Aggregate available balance has dropped below zero ({{ $value }})"
-              description: "Negative balance detected in prepaid charging accounts violates non-negative constraint."
-              runbook: "python3 scripts/rating-engine.py report"
-
-          - alert: ChargingActiveAccountsZero
-            expr: charging_active_accounts == 0
-            for: 10s
-            labels:
-              severity: warning
-              layer: charging-billing
-              component: balance-manager
-            annotations:
-              summary: "Zero active prepaid subscriber charging accounts found"
-              description: "Subscriber accounts have not been initialized or all accounts are suspended."
-              runbook: "python3 scripts/rating-engine.py init-db"
-
-          - alert: ChargingUnratedUsageHigh
-            expr: (sum(charging_cdr_records_total) - sum(charging_usage_rated_total)) > 50
-            for: 1m
-            labels:
-              severity: warning
-              layer: charging-billing
-              component: rating-engine
-            annotations:
-              summary: "Unrated CDR backlog exceeds 50 records"
-              description: "CDR generation is outpacing rating engine ingestion."
-              runbook: "python3 scripts/rating-engine.py rate-cdrs"
-
-          - alert: ChargingInsufficientBalanceSpike
-            expr: rate(charging_insufficient_balance_total[5m]) > 0.5
-            for: 1m
-            labels:
-              severity: warning
-              layer: charging-billing
-              component: rating-engine
-            annotations:
-              summary: "High rate of call attempts rejected due to insufficient prepaid balance"
-              description: "Subscribers are exhausting balances without top-up activity."
-              runbook: "python3 scripts/rating-engine.py report"

@@ -19,11 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Roaming billing: a call is billed per leg. A home caller now pays the domestic rate even when the recipient roams, and the roaming recipient pays its own incoming leg. Before, Erlang charged only UE3 and Python charged the caller the roaming rate. Rules in `docs/charging/charging-rules.md`; `tests/charging-cases.json` runs against both engines. Calls already rated are not billed again.
+- `test-ims-call.sh` fails when either side received less than 95 % of the RTP packets sent; before, a call without any audio passed. `verify-lab.sh` and `validate-ims-call.sh` report the measured packets instead of a fixed "25/25 (0% loss)".
+- `measure-kpis.sh` dials each call type three times, computes the call success rate from the results (it was fixed at 100 %) and exits `1` when a KPI fails.
+- QoE metrics, including MOS, have no data unless they were measured in the last hour; the exporter used to publish 4.40. The GUI shows "No data". `measure-kpis.sh` now delivers its result to the in-cluster exporter.
+- Alerting: 11 rules that could never fire are removed, `RoamingUeDetached` uses a measured value, and `Open5gsNfDown` is new. 16 rules remain; see `docs/observability/alerting.md`.
 - Charging API: `consume` and `refund` on a closed reservation return `409`, and data events require a `dnn`.
 
 ### Fixed
 - Charging: reserve + event + consume billed one session twice; the Python reconciliation did not notice. An unknown caller's call was charged to the recipient. `consume`/`refund` accepted another account. Inactive accounts were charged. Reservations never expired. A numeric top-up `reference_id` was credited on every retry (Erlang). Zero-second calls cost 0.07 (Erlang).
 - Charging: the Python API rejected every data event, and UE3 had no tariff for the IMS bearer (`tariff-premium-roaming-data-ims`, zero-rated like the others).
+- `test-ims-call.sh` and `measure-kpis.sh` could decide that running UEs were missing (`grep -q` with `pipefail`) and restart all of them.
 - Exporter: calls to UE1 were missing from the call and revenue totals, and UE3 calls were priced with the standard roaming rate.
 - Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
 - Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.

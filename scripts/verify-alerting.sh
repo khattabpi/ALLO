@@ -143,10 +143,10 @@ else
 fi
 
 # Category B: 5GC Core
-if has_alert_rule "Open5gsRegisteredUeDrop" && has_alert_rule "Open5gsPduSessionInactive" && has_alert_rule "Open5gsNgapN2Failure"; then
-    check_pass "[ALERT-09] 5G Core Alert Rules" "Open5gsRegisteredUeDrop, Open5gsPduSessionInactive, Open5gsNgapN2Failure active"
+if has_alert_rule "Open5gsNfDown"; then
+    check_pass "[ALERT-09] 5G Core Alert Rules" "Open5gsNfDown active"
 else
-    check_fail "[ALERT-09] 5G Core Alert Rules" "Missing required 5G Core alert rules"
+    check_fail "[ALERT-09] 5G Core Alert Rules" "Missing Open5gsNfDown"
 fi
 
 # Category C: IMS / SIP
@@ -171,10 +171,10 @@ else
 fi
 
 # Category F: Roaming
-if has_alert_rule "RoamingUeDetached" && has_alert_rule "RoamingLboUserPlaneDown" && has_alert_rule "RoamingSuccessRateLow"; then
-    check_pass "[ALERT-13] Roaming Alert Rules" "RoamingUeDetached, RoamingLboUserPlaneDown, RoamingSuccessRateLow active"
+if has_alert_rule "RoamingUeDetached"; then
+    check_pass "[ALERT-13] Roaming Alert Rules" "RoamingUeDetached active"
 else
-    check_fail "[ALERT-13] Roaming Alert Rules" "Missing Roaming alert rules"
+    check_fail "[ALERT-13] Roaming Alert Rules" "Missing RoamingUeDetached"
 fi
 
 # ------------------------------------------------------------------------------

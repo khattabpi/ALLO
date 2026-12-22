@@ -48,8 +48,9 @@ This document maps every metric defined in [`metrics-model.md`](metrics-model.md
 > `open5gs_5gc_ngap_n2_associations` is read from the UERANSIM gNB log when the
 > exporter can open it (exporter run on the host); the in-cluster exporter mounts
 > the kind node's `/tmp`, not the host's, so it publishes the scenario value `1`.
-> The same applies to the QoE gauges, which come from `/tmp/kpi-latest.json` when
-> present and otherwise carry built-in baseline values. Enabling Open5GS's built-in
+> The QoE gauges come from `/tmp/kpi-latest.json`, which `measure-kpis.sh` copies into
+> the kind node. Without a measurement from the last hour they have no samples.
+> Enabling Open5GS's built-in
 > Prometheus metrics endpoints on the AMF/SMF is the reliable way to measure these
 > values in-cluster.
 
@@ -84,12 +85,12 @@ This document maps every metric defined in [`metrics-model.md`](metrics-model.md
 ### 3.6 Service Assurance & QoE Metrics
 | Metric | Source Component | Query / Extraction Command | Expected Baseline Value |
 |---|---|---|---|
-| `qoe_telecom_pdd_seconds{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.signaling.pdd_ms / 1000'` | $<0.200$ s ($<200$ ms) |
-| `qoe_telecom_cst_seconds{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.signaling.cst_ms / 1000'` | $<0.500$ s ($<500$ ms) |
-| `qoe_telecom_cssr_percent{call_type="domestic"}`| KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.signaling.cssr_pct'` | `100.0`% |
-| `qoe_telecom_packet_loss_ratio{call_type="domestic"}`| KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.media.packet_loss_pct / 100'` | `0.0` |
-| `qoe_telecom_jitter_ms{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.media.rfc3550_jitter_ms'` | $<20.0$ ms |
-| `qoe_telecom_mos_estimated{call_type="domestic"}` | ITU-T G.107 E-Model | `sudo bash scripts/measure-kpis.sh --json \| jq '.results.domestic.media.estimated_mos'` | $>4.30$ (G.711 max ~4.41) |
+| `qoe_telecom_pdd_seconds{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].sip_kpis.pdd_ms / 1000'` | $<0.200$ s ($<200$ ms) |
+| `qoe_telecom_cst_seconds{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].sip_kpis.cst_ms / 1000'` | $<0.500$ s ($<500$ ms) |
+| `qoe_telecom_cssr_percent{call_type="domestic"}`| KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].sip_kpis.cssr_pct'` | `100.0`% |
+| `qoe_telecom_packet_loss_ratio{call_type="domestic"}`| KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].rtp_kpis.forward_leg.loss_pct / 100'` | `0.0` |
+| `qoe_telecom_jitter_ms{call_type="domestic"}` | KPI Measurement Engine | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].rtp_kpis.forward_leg.jitter_ms'` | $<20.0$ ms |
+| `qoe_telecom_mos_estimated{call_type="domestic"}` | ITU-T G.107 E-Model | `sudo bash scripts/measure-kpis.sh --json \| jq '.[0].voice_quality.estimated_mos'` | $>4.30$ (G.711 max ~4.41) |
 
 ---
 

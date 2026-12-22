@@ -28,6 +28,7 @@ RTPENGINE_PORT = int(os.environ.get("RTPENGINE_PORT", 22222))
 PCSCF_HOST = os.environ.get("PCSCF_HOST", "172.19.0.2")
 PCSCF_PORT = int(os.environ.get("PCSCF_PORT", 5060))
 KPI_FILE = os.environ.get("KPI_FILE", "/tmp/kpi-latest.json")
+KPI_MAX_AGE_SECONDS = 3600  # an older measurement says nothing about the network now
 
 def query_rtpengine():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -302,46 +303,46 @@ def query_ue_network_usage():
             })
     return usage
 
-def query_kpis():
-    kpis = {
-        "domestic": {
-            "pdd_s": 0.004, "cst_s": 0.055, "cssr_pct": 100.0,
-            "loss_fwd": 0.0, "loss_rev": 0.0,
-            "jitter_fwd_ms": 0.5, "jitter_rev_ms": 0.5,
-            "r_factor": 92.8, "mos": 4.40
-        },
-        "roaming": {
-            "pdd_s": 0.004, "cst_s": 0.054, "cssr_pct": 100.0,
-            "loss_fwd": 0.0, "loss_rev": 0.0,
-            "jitter_fwd_ms": 0.5, "jitter_rev_ms": 0.5,
-            "r_factor": 92.8, "mos": 4.40
-        }
-    }
-    if os.path.exists(KPI_FILE):
-        try:
+def qoe_metrics():
+    """Lines for the QoE gauges measured by measure-kpis.sh.
+
+    A value that was not measured, or was measured too long ago, gets no sample: "no data" in
+    Prometheus and Grafana, never an assumed value.
+    """
+    reports = {}
+    try:
+        if time.time() - os.path.getmtime(KPI_FILE) <= KPI_MAX_AGE_SECONDS:
             with open(KPI_FILE, "r") as f:
-                data = json.load(f)
-                for item in data:
-                    ctype = "domestic" if "Domestic" in item.get("call_type", "") else "roaming"
-                    sip = item.get("sip_kpis", {})
-                    rtp = item.get("rtp_kpis", {})
-                    vq = item.get("voice_quality", {})
-                    fwd = rtp.get("forward_leg", {})
-                    rev = rtp.get("reverse_leg", {})
-                    kpis[ctype] = {
-                        "pdd_s": sip.get("pdd_ms", 4.0) / 1000.0,
-                        "cst_s": sip.get("cst_ms", 55.0) / 1000.0,
-                        "cssr_pct": sip.get("cssr_pct", 100.0),
-                        "loss_fwd": fwd.get("loss_pct", 0.0) / 100.0,
-                        "loss_rev": rev.get("loss_pct", 0.0) / 100.0,
-                        "jitter_fwd_ms": fwd.get("jitter_ms", 0.5),
-                        "jitter_rev_ms": rev.get("jitter_ms", 0.5),
-                        "r_factor": vq.get("r_factor", 92.8),
-                        "mos": vq.get("estimated_mos", 4.40)
-                    }
-        except Exception:
-            pass
-    return kpis
+                for item in json.load(f):
+                    reports["domestic" if "Domestic" in item["call_type"] else "roaming"] = item
+    except (OSError, ValueError, KeyError, TypeError):
+        reports = {}
+
+    both = (("forward", "forward_leg"), ("reverse", "reverse_leg"))
+    specs = [  # metric, help, scale, [(extra label, path in the report)]
+        ("qoe_telecom_pdd_seconds", "Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing", 0.001, [("", ("sip_kpis", "pdd_ms"))]),
+        ("qoe_telecom_cst_seconds", "Call Setup Time (CST) from SIP INVITE to 200 OK", 0.001, [("", ("sip_kpis", "cst_ms"))]),
+        ("qoe_telecom_cssr_percent", "Call Setup Success Rate percentage", 1, [("", ("sip_kpis", "cssr_pct"))]),
+        ("qoe_telecom_packet_loss_ratio", "RTP packet loss ratio (0.0=0% loss)", 0.01,
+         [(f',direction="{d}"', ("rtp_kpis", leg, "loss_pct")) for d, leg in both]),
+        ("qoe_telecom_jitter_ms", "RFC 3550 RTP inter-arrival jitter in milliseconds", 1,
+         [(f',direction="{d}"', ("rtp_kpis", leg, "jitter_ms")) for d, leg in both]),
+        ("qoe_telecom_r_factor", "ITU-T G.107 E-model transmission rating factor (0-100)", 1, [("", ("voice_quality", "r_factor"))]),
+        ("qoe_telecom_mos_estimated", "Mean Opinion Score estimated from measured loss and jitter", 1,
+         [("", ("voice_quality", "estimated_mos"))]),
+    ]
+    lines = []
+    for name, text, scale, series in specs:
+        lines.append(f"# HELP {name} {text} [no data unless measure-kpis.sh ran in the last hour]")
+        lines.append(f"# TYPE {name} gauge")
+        for call_type, report in sorted(reports.items()):
+            for label, path in series:
+                value = report
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                if isinstance(value, (int, float)):
+                    lines.append(f'{name}{{call_type="{call_type}"{label}}} {round(value * scale, 6)}')
+    return lines
 
 def generate_prometheus_metrics():
     rtp = query_rtpengine()
@@ -350,7 +351,6 @@ def generate_prometheus_metrics():
     pods = query_k8s_infra()
     core = query_5g_core_status()
     usage = query_ue_network_usage()
-    kpis = query_kpis()
 
     lines = []
 
@@ -564,44 +564,7 @@ def generate_prometheus_metrics():
     # --------------------------------------------------------------------------
     # Category F: Service Assurance & Voice Quality
     # --------------------------------------------------------------------------
-    lines.append("# HELP qoe_telecom_pdd_seconds Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_pdd_seconds gauge")
-    lines.append(f'qoe_telecom_pdd_seconds{{call_type="domestic"}} {kpis["domestic"]["pdd_s"]}')
-    lines.append(f'qoe_telecom_pdd_seconds{{call_type="roaming"}} {kpis["roaming"]["pdd_s"]}')
-
-    lines.append("# HELP qoe_telecom_cst_seconds Call Setup Time (CST) from SIP INVITE to 200 OK [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_cst_seconds gauge")
-    lines.append(f'qoe_telecom_cst_seconds{{call_type="domestic"}} {kpis["domestic"]["cst_s"]}')
-    lines.append(f'qoe_telecom_cst_seconds{{call_type="roaming"}} {kpis["roaming"]["cst_s"]}')
-
-    lines.append("# HELP qoe_telecom_cssr_percent Call Setup Success Rate percentage [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_cssr_percent gauge")
-    lines.append(f'qoe_telecom_cssr_percent{{call_type="domestic"}} {kpis["domestic"]["cssr_pct"]}')
-    lines.append(f'qoe_telecom_cssr_percent{{call_type="roaming"}} {kpis["roaming"]["cssr_pct"]}')
-
-    lines.append("# HELP qoe_telecom_packet_loss_ratio RTP packet loss ratio (0.0=0% loss) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_packet_loss_ratio gauge")
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="forward"}} {kpis["domestic"]["loss_fwd"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["loss_rev"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="forward"}} {kpis["roaming"]["loss_fwd"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["loss_rev"]}')
-
-    lines.append("# HELP qoe_telecom_jitter_ms RFC 3550 RTP inter-arrival jitter in milliseconds [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_jitter_ms gauge")
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="forward"}} {kpis["domestic"]["jitter_fwd_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["jitter_rev_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="forward"}} {kpis["roaming"]["jitter_fwd_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["jitter_rev_ms"]}')
-
-    lines.append("# HELP qoe_telecom_r_factor ITU-T G.107 E-model transmission rating factor (0-100) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_r_factor gauge")
-    lines.append(f'qoe_telecom_r_factor{{call_type="domestic"}} {kpis["domestic"]["r_factor"]}')
-    lines.append(f'qoe_telecom_r_factor{{call_type="roaming"}} {kpis["roaming"]["r_factor"]}')
-
-    lines.append("# HELP qoe_telecom_mos_estimated Estimated Mean Opinion Score (1.00 - 4.40+) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_mos_estimated gauge")
-    lines.append(f'qoe_telecom_mos_estimated{{call_type="domestic"}} {kpis["domestic"]["mos"]}')
-    lines.append(f'qoe_telecom_mos_estimated{{call_type="roaming"}} {kpis["roaming"]["mos"]}')
+    lines += qoe_metrics()
 
     # --------------------------------------------------------------------------
     # Category G: Multi-PLMN & Roaming Specific Telemetry

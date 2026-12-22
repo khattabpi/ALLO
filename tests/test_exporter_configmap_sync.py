@@ -20,7 +20,9 @@ import re
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -28,6 +30,9 @@ import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPORTER = os.path.join(REPO_ROOT, "scripts", "telecom-exporter.py")
+sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+import ims_checks  # noqa: E402
+
 MONITORING = os.path.join(REPO_ROOT, "k8s", "monitoring")
 
 METRIC = r'[a-zA-Z_:][a-zA-Z0-9_:]*'
@@ -298,9 +303,13 @@ class ExporterConfigMapSyncTests(unittest.TestCase):
         self.assertGreater(len(referenced), 20, "expression parser found too few metric names")
         # Per-pod series exist only for pods the exporter can list; everything
         # else must have samples even when nothing at all is observable.
+        # QoE has samples only after a measurement; it must still be a known metric.
         missing = {n: sorted(s) for n, s in referenced.items()
-                   if n not in self.samples and not n.startswith("k8s_infra_")}
+                   if n not in self.samples and not n.startswith(("k8s_infra_", "qoe_telecom_"))}
         self.assertEqual({}, missing, "metrics used by alerts/dashboards but not emitted")
+        for name in referenced:
+            if name.startswith("qoe_telecom_"):
+                self.assertIn(f"# TYPE {name} gauge", self.output)
 
     def test_alert_and_dashboard_metrics_emitted_with_pod_list(self):
         module = load_exporter()
@@ -321,19 +330,64 @@ class ExporterConfigMapSyncTests(unittest.TestCase):
                                                stderr="")
 
         module.subprocess = types.SimpleNamespace(run=pods_only)
-        samples = parse_exposition(module.generate_prometheus_metrics())
+        with tempfile.TemporaryDirectory() as tmp:
+            module.KPI_FILE = self.kpi_file(tmp)
+            samples = parse_exposition(module.generate_prometheus_metrics())
         missing = {n: sorted(s) for n, s in self.referenced_metrics().items() if n not in samples}
         self.assertEqual({}, missing, "metrics used by alerts/dashboards but not emitted")
         self.assertIn(('{component="icscf"}', 1.0), samples["ims_sip_server_status"])
 
-    def test_unrated_usage_alert_uses_aggregated_difference(self):
-        rule = next(r for r in alert_rules() if r.get("alert") == "ChargingUnratedUsageHigh")
-        self.assertEqual("(sum(charging_cdr_records_total) - sum(charging_usage_rated_total)) > 50",
-                         rule["expr"].strip())
-        for r in alert_rules():
-            # One-to-one matching on an empty label set fails as soon as the left
-            # side has more than one series.
-            self.assertNotIn("on()", r["expr"].replace(" ", ""), r.get("alert"))
+    def kpi_file(self, folder, **voice):
+        """A report as measure-kpis.sh writes it."""
+        rtp = ims_checks.analyze_rtp([{"seq": i, "ts": i * 160, "arr": i * 0.02} for i in range(24)], 25)
+        reports = [ims_checks.kpi_result(label, [{"error": None, "pdd_ms": 5.0, "cst_ms": 60.0, "forward": rtp, "reverse": rtp}])
+                   for label in ("Domestic", "Roaming")]
+        for r in reports:
+            r["voice_quality"].update(voice)
+        path = os.path.join(folder, "kpi.json")
+        with open(path, "w") as out:
+            json.dump(reports, out)
+        return path
+
+    def test_qoe_is_published_only_when_measured_recently(self):
+        self.assertFalse([n for n in self.samples if n.startswith("qoe_")], "no measurement, no value")
+        module = load_exporter()
+        with tempfile.TemporaryDirectory() as tmp:
+            module.KPI_FILE = self.kpi_file(tmp)
+            samples = parse_exposition("\n".join(module.qoe_metrics()))
+            self.assertIn(('{call_type="domestic",direction="reverse"}', 0.04), samples["qoe_telecom_packet_loss_ratio"])
+            self.assertIn(('{call_type="roaming"}', 0.005), samples["qoe_telecom_pdd_seconds"])
+
+            module.KPI_FILE = self.kpi_file(tmp, estimated_mos=None)
+            samples = parse_exposition("\n".join(module.qoe_metrics()))
+            self.assertNotIn("qoe_telecom_mos_estimated", samples)
+            self.assertIn("qoe_telecom_cssr_percent", samples)
+
+            two_hours_ago = time.time() - 7200
+            os.utime(module.KPI_FILE, (two_hours_ago, two_hours_ago))
+            self.assertEqual({}, parse_exposition("\n".join(module.qoe_metrics())))
+
+            with open(module.KPI_FILE, "w") as out:
+                out.write('["broken"]')
+            self.assertEqual({}, parse_exposition("\n".join(module.qoe_metrics())))
+
+    def test_every_alert_uses_measured_values(self):
+        """An alert on a constant, or on a value derived from one, can never fire."""
+        help_text = dict(re.findall(r"(?m)^# HELP (\S+) (.*)$", self.output))
+        for rule in alert_rules():
+            for name in metric_names(rule["expr"]) - NOT_FROM_EXPORTER:
+                if name.startswith("k8s_infra_"):
+                    continue
+                self.assertNotRegex(help_text[name], "scenario value|not measured|derived|seed", f"{rule['alert']} uses {name}")
+            # One-to-one matching on an empty label set fails as soon as the left side has
+            # more than one series.
+            self.assertNotIn("on()", rule["expr"].replace(" ", ""), rule["alert"])
+
+    def test_documentation_lists_exactly_the_deployed_rules(self):
+        names = [r["alert"] for r in alert_rules()]
+        doc = read_text(os.path.join(REPO_ROOT, "docs", "observability", "alerting.md"))
+        self.assertIn(f"All {len(names)} alert rules", doc)
+        self.assertEqual(sorted(names), sorted(re.findall(r"(?m)^\| \*\*`(\w+)`\*\*", doc)))
 
 
 if __name__ == "__main__":

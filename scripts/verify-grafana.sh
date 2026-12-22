@@ -207,17 +207,17 @@ else
 fi
 
 QOE_MOS=$(query_grafana_proxy 'qoe_telecom_mos_estimated{call_type="domestic"}')
-MOS_VAL=$(echo "$QOE_MOS" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
+MOS_VAL=$(echo "$QOE_MOS" | jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo "0")
 if (( $(echo "$MOS_VAL >= 4.0" | bc -l) )); then
     check_pass "[GRAFANA-16] QoE Service Assurance" "Estimated MOS visible in Grafana (${MOS_VAL} / 4.50)"
 else
-    check_fail "[GRAFANA-16] QoE Service Assurance" "MOS value missing or below 4.0"
+    check_fail "[GRAFANA-16] QoE Service Assurance" "MOS below 4.0 or no data (run: sudo bash scripts/measure-kpis.sh)"
 fi
 
 ROAM_STAT=$(query_grafana_proxy 'roaming_ue_attached_status{ue_id="ue3"}')
 ROAM_ATT=$(echo "$ROAM_STAT" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
 if [[ "$ROAM_ATT" == "1" ]]; then
-    check_pass "[GRAFANA-17] Roaming Telemetry" "UE3 roaming attachment state visible in Grafana (ATTACHED)"
+    check_pass "[GRAFANA-17] Roaming Telemetry" "UE3 roaming series visible in Grafana (lab scenario value, not measured)"
 else
     check_fail "[GRAFANA-17] Roaming Telemetry" "Roaming status missing or not attached"
 fi

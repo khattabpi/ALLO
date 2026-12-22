@@ -120,7 +120,7 @@ echo -e "\n${CYAN}4. Category B: 5G Core Control & User Plane (open5gs_5gc_*)${N
 RES_UES=$(query_promql "open5gs_5gc_registered_ues")
 UES_CNT=$(echo "$RES_UES" | jq '.data.result | length' 2>/dev/null || echo 0)
 if [[ "$UES_CNT" -eq 3 ]]; then
-    check_pass "[OBS-5GC-01] open5gs_5gc_registered_ues" "3 UEs active across PLMNs 602/03, 602/04, 218/90"
+    check_pass "[OBS-5GC-01] open5gs_5gc_registered_ues" "3 PLMN series present (lab scenario values, not measured)"
 else
     check_fail "[OBS-5GC-01] open5gs_5gc_registered_ues" "Expected 3 UEs, got ${UES_CNT}"
 fi
@@ -128,7 +128,7 @@ fi
 RES_PDU=$(query_promql "open5gs_5gc_active_pdu_sessions")
 PDU_CNT=$(echo "$RES_PDU" | jq '.data.result | length' 2>/dev/null || echo 0)
 if [[ "$PDU_CNT" -eq 6 ]]; then
-    check_pass "[OBS-5GC-02] open5gs_5gc_active_pdu_sessions" "6 Dual PDU sessions active (internet + ims per UE)"
+    check_pass "[OBS-5GC-02] open5gs_5gc_active_pdu_sessions" "6 series present (lab scenario values, not measured)"
 else
     check_fail "[OBS-5GC-02] open5gs_5gc_active_pdu_sessions" "Expected 6 sessions, got ${PDU_CNT}"
 fi
@@ -136,7 +136,7 @@ fi
 RES_N2=$(query_promql "open5gs_5gc_ngap_n2_associations")
 N2_CNT=$(echo "$RES_N2" | jq '.data.result | length' 2>/dev/null || echo 0)
 if [[ "$N2_CNT" -eq 2 ]]; then
-    check_pass "[OBS-5GC-03] open5gs_5gc_ngap_n2_associations" "Dual N2 SCTP associations connected (gNodeB-Home & gNodeB-Visited)"
+    check_pass "[OBS-5GC-03] open5gs_5gc_ngap_n2_associations" "2 series present (measured only when the exporter can read the gNB log)"
 else
     check_fail "[OBS-5GC-03] open5gs_5gc_ngap_n2_associations" "Expected 2 associations, got ${N2_CNT}"
 fi
@@ -178,7 +178,7 @@ fi
 RES_PKTS=$(query_promql "ims_rtp_packets_relayed_total")
 PKTS_VAL=$(echo "$RES_PKTS" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
 if [[ "$PKTS_VAL" -gt 0 ]]; then
-    check_pass "[OBS-RTP-02] ims_rtp_packets_relayed_total" "${PKTS_VAL} RTP packets relayed with 0% loss"
+    check_pass "[OBS-RTP-02] ims_rtp_packets_relayed_total" "${PKTS_VAL} RTP packets relayed"
 else
     check_fail "[OBS-RTP-02] ims_rtp_packets_relayed_total" "No relayed packets recorded"
 fi
@@ -212,20 +212,23 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${CYAN}8. Category F: Service Assurance & Voice Quality (qoe_telecom_*)${NC}"
 
+# QoE has no data until measure-kpis.sh has run in the last hour
 RES_MOS=$(query_promql 'qoe_telecom_mos_estimated{call_type="domestic"}')
-MOS_VAL=$(echo "$RES_MOS" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
-if (( $(echo "$MOS_VAL >= 4.0" | bc -l) )); then
+MOS_VAL=$(echo "$RES_MOS" | jq -r '.data.result[0].value[1] // "none"' 2>/dev/null || echo "none")
+if [[ "$MOS_VAL" == "none" ]]; then
+    check_fail "[OBS-QOE-01] qoe_telecom_mos_estimated" "no data, run: sudo bash scripts/measure-kpis.sh"
+elif (( $(echo "$MOS_VAL >= 4.0" | bc -l) )); then
     check_pass "[OBS-QOE-01] qoe_telecom_mos_estimated" "Domestic estimated MOS = ${MOS_VAL} (Target: >= 4.0)"
 else
     check_fail "[OBS-QOE-01] qoe_telecom_mos_estimated" "MOS ${MOS_VAL} below target 4.0"
 fi
 
 RES_CSSR=$(query_promql 'qoe_telecom_cssr_percent{call_type="roaming"}')
-CSSR_VAL=$(echo "$RES_CSSR" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
+CSSR_VAL=$(echo "$RES_CSSR" | jq -r '.data.result[0].value[1] // "none"' 2>/dev/null || echo "none")
 if [[ "$CSSR_VAL" == "100" || "$CSSR_VAL" == "100.0" ]]; then
     check_pass "[OBS-QOE-02] qoe_telecom_cssr_percent" "Roaming CSSR = 100.0%"
 else
-    check_fail "[OBS-QOE-02] qoe_telecom_cssr_percent" "CSSR is ${CSSR_VAL}%"
+    check_fail "[OBS-QOE-02] qoe_telecom_cssr_percent" "CSSR is ${CSSR_VAL} (none = no data, run: sudo bash scripts/measure-kpis.sh)"
 fi
 
 # ------------------------------------------------------------------------------
@@ -236,7 +239,7 @@ echo -e "\n${CYAN}9. Category G: Multi-PLMN Roaming Telemetry (roaming_*)${NC}"
 RES_ROAM_ATT=$(query_promql "roaming_ue_attached_status")
 ROAM_ATT_VAL=$(echo "$RES_ROAM_ATT" | jq -r '.data.result[0].value[1]' 2>/dev/null || echo "0")
 if [[ "$ROAM_ATT_VAL" == "1" ]]; then
-    check_pass "[OBS-ROAM-01] roaming_ue_attached_status" "UE3 roaming attachment active (HPLMN: 602/03 -> VPLMN: 218/90)"
+    check_pass "[OBS-ROAM-01] roaming_ue_attached_status" "series present (lab scenario value, not measured)"
 else
     check_fail "[OBS-ROAM-01] roaming_ue_attached_status" "Roaming attachment down"
 fi
