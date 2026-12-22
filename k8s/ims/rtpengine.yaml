@@ -28,7 +28,9 @@ spec:
             - -c
             - |
               echo "[+] Starting RTPEngine on IMS Gateway 10.46.0.1..."
-              exec rtpengine -f -L 6 -E -i 10.46.0.1 -n 0.0.0.0:22222 --port-min 20000 --port-max 20100
+              # The control protocol has no authentication. Its two clients, the P-CSCF and the
+              # exporter, also run in the node's network, so loopback is enough.
+              exec rtpengine -f -L 6 -E -i 10.46.0.1 -n 127.0.0.1:22222 --port-min 20000 --port-max 20100
           ports:
             - name: control
               containerPort: 22222
@@ -40,20 +42,3 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: rtpengine
-  namespace: ims
-  labels:
-    app: rtpengine
-spec:
-  type: ClusterIP
-  selector:
-    app: rtpengine
-  ports:
-    - name: control
-      port: 22222
-      targetPort: 22222
-      protocol: UDP

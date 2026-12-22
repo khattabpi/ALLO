@@ -670,7 +670,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 "pcscf": "10.46.0.1:5060",
                 "icscf": "kamailio-icscf.ims.svc.cluster.local:5060",
                 "scscf": "kamailio-scscf.ims.svc.cluster.local:5060",
-                "rtpengine": "10.46.0.1:22222"
+                "rtpengine": "127.0.0.1:22222 (node)"
             },
             "subscribers": {
                 "total": len(UE_CONFIGS),

@@ -23,7 +23,7 @@ import threading
 import time
 
 PORT = int(os.environ.get("EXPORTER_PORT", 9100))
-RTPENGINE_HOST = os.environ.get("RTPENGINE_HOST", "172.19.0.2")
+RTPENGINE_HOST = os.environ.get("RTPENGINE_HOST", "127.0.0.1")  # loopback of the node only
 RTPENGINE_PORT = int(os.environ.get("RTPENGINE_PORT", 22222))
 PCSCF_HOST = os.environ.get("PCSCF_HOST", "172.19.0.2")
 PCSCF_PORT = int(os.environ.get("PCSCF_PORT", 5060))

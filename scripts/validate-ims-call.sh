@@ -82,7 +82,7 @@ echo ""
 
 # 2. DNS & Service Endpoint Resolution
 echo -e "${BOLD}2. Core DNS & Internal Routing${NC}"
-for svc_host in kamailio-scscf.ims.svc.cluster.local kamailio-icscf.ims.svc.cluster.local rtpengine.ims.svc.cluster.local; do
+for svc_host in kamailio-scscf.ims.svc.cluster.local kamailio-icscf.ims.svc.cluster.local; do
     if kubectl -n ims exec deployment/kamailio-pcscf -- python3 -c "import socket; socket.gethostbyname('${svc_host}')" 2>/dev/null; then
         check_pass "DNS Resolution for ${svc_host}: Resolved successfully"
     else
@@ -111,14 +111,8 @@ else
 fi
 
 # Check RTPEngine NG Control Protocol
-if python3 -c "
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(2.0)
-s.sendto(b'1234_1 d7:command4:pinge', ('172.19.0.2', 22222))
-resp, _ = s.recvfrom(1024)
-assert b'pong' in resp
-" 2>/dev/null || kubectl -n ims exec deployment/kamailio-pcscf -- python3 -c "
+# (loopback of the node only, so ask from the P-CSCF)
+if kubectl -n ims exec deployment/kamailio-pcscf -- python3 -c "
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(2.0)

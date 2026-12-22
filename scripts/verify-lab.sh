@@ -481,14 +481,8 @@ assert b'200 OK' in resp
     fi
 
     # Check RTPEngine NG Protocol Control Socket
-    if python3 -c "
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(2.0)
-s.sendto(b'1234_1 d7:command4:pinge', ('172.19.0.2', 22222))
-resp, _ = s.recvfrom(1024)
-assert b'pong' in resp
-" 2>/dev/null || kubectl -n ims exec deployment/kamailio-pcscf -- python3 -c "
+    # It listens on the loopback of the node only, so ask from the P-CSCF
+    if kubectl -n ims exec deployment/kamailio-pcscf -- python3 -c "
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(2.0)

@@ -160,11 +160,12 @@ apply_manifests() {
     kubectl apply -f "${REPO_ROOT}/k8s/ims/configmap.yaml"
   mongo_ensure_secret
     kubectl apply -f "${REPO_ROOT}/k8s/ims/rtpengine.yaml"
-  kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
-  mongo_ensure_users
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/scscf.yaml"
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/icscf.yaml"
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/pcscf.yaml"
+    # Older versions had a Service for the control port, which is now loopback only
+    kubectl -n "${IMS_NAMESPACE}" delete service rtpengine --ignore-not-found
+    local cscf
+    for cscf in scscf icscf pcscf; do
+      apply_workload "${REPO_ROOT}/k8s/ims/${cscf}.yaml" "${REPO_ROOT}/k8s/ims/configmap.yaml"
+    done
   fi
 
   if [ -d "${REPO_ROOT}/k8s/monitoring" ]; then
