@@ -18,6 +18,7 @@ import math
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import types
@@ -234,6 +235,52 @@ class ExporterConfigMapSyncTests(unittest.TestCase):
         self.assertNotRegex(self.output, r'(?m)^ims_sip_server_status\{component="(icscf|scscf)"\}')
         self.assertRegex(self.output, r'(?m)^ims_sip_server_status\{component="pcscf"\} 0$')
         self.assertRegex(self.output, r'(?m)^ims_sip_registered_subscribers\{[^}]*\} 0$')
+
+    def test_cdr_totals_cover_every_direction_and_bill_each_leg(self):
+        ue1, ue2, ue3 = "sip:ue1@ims.lab", "sip:ue2@ims.lab", "sip:ue3@ims.lab"
+        totals = self.exporter.cdr_totals([
+            [ue1, ue2, 1, 10, 1], [ue2, ue1, 1, 10, 1],   # domestic, both directions: 2 x 0.25
+            [ue1, ue3, 1, 10, 1],                         # 0.25 for UE1 + 0.50 for UE3
+            [ue3, ue1, 2, 10, 1],                         # one answered, one unanswered: 0.50
+            ["sip:alien@ims.lab", ue3, 1, 10, 1],         # unknown caller: counted, not billed
+        ])
+        self.assertEqual((6, 2, 4), (totals["total_cdrs"], totals["domestic_cdrs"], totals["roaming_cdrs"]))
+        self.assertEqual(50, totals["total_duration"])
+        self.assertAlmostEqual(0.75, totals["revenue_domestic"])
+        self.assertAlmostEqual(1.0, totals["revenue_roaming"])
+
+    def test_exporter_prices_match_the_tariffs(self):
+        with open(os.path.join(REPO_ROOT, "configs", "charging", "tariffs.yaml")) as f:
+            tariffs = {t["id"]: (t["setup_charge"], t["unit_rate"]) for t in yaml.safe_load(f)["tariffs"]}
+        self.assertEqual(tariffs["tariff-domestic-voice"], self.exporter.DOMESTIC_VOICE)
+        self.assertEqual(tariffs["tariff-premium-roaming-voice"], self.exporter.UE3_ROAMING_VOICE)
+
+    def test_cdr_query_runs_and_survives_hostile_uris(self):
+        """Runs the exporter's real in-pod query against a real database."""
+        module = load_exporter()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "kamailio.sqlite")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE cdrs (id INTEGER PRIMARY KEY, caller TEXT, callee TEXT, duration INTEGER)")
+            con.execute("CREATE TABLE acc (method TEXT)")
+            con.executemany("INSERT INTO cdrs (caller, callee, duration) VALUES (?, ?, ?)",
+                            [("sip:ue2@ims.lab", "sip:ue1@ims.lab", 10), ('sip:x"} 1\nevil', "sip:ue3@ims.lab", 5)])
+            con.execute("INSERT INTO acc VALUES ('BYE')")
+            con.commit()
+            con.close()
+
+            def local_pod(cmd, *args, **kwargs):
+                if "SELECT caller, callee, COUNT" not in str(cmd):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+                local = cmd.split(" -- ", 1)[1].replace("/etc/kamailio/db/kamailio.sqlite", db)
+                return subprocess.run(local, *args, **kwargs)
+
+            module.subprocess = types.SimpleNamespace(run=local_pod)
+            samples = parse_exposition(module.generate_prometheus_metrics())
+        self.assertIn(('{call_type="domestic",sip_code="200"}', 1.0), samples["charging_cdr_records_total"])
+        self.assertIn(('{call_type="roaming",sip_code="200"}', 1.0), samples["charging_cdr_records_total"])
+        self.assertEqual(0.25, samples["charging_revenue_total"][0][1])
+        self.assertIn(('{sip_method="BYE",component="scscf"}', 1.0), samples["ims_sip_requests_total"])
 
     @staticmethod
     def referenced_metrics():
