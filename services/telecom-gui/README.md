@@ -29,7 +29,7 @@ A professional, engineering-grade web management console providing real-time vis
      * **Domestic Call**: $\text{UE1 } (602/03) \longleftrightarrow \text{UE2 } (602/04)$
      * **Inter-PLMN Roaming Call**: $\text{UE1 } (602/03) \longleftrightarrow \text{UE3 } (218/90)$
      * **Reverse Roaming Call**: $\text{UE3 } (218/90) \longleftrightarrow \text{UE1 } (602/03)$
-   * Real-time terminal log stream showing SIP Digest MD5 challenge/response, $25/25$ G.711 PCMU RTP packet counters ($0\%$ loss), and immediate rated balance deductions.
+   * Real-time terminal log stream showing SIP Digest MD5 challenge/response, the measured G.711 PCMU RTP packet counters, and immediate rated balance deductions.
 
 4. **Revenue & Rating Control Center**:
    * Live Prepaid Account balances ($Available$, $Consumed$, $Reserved$).

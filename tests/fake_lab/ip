@@ -1,0 +1,15 @@
+#!/bin/bash
+# Stands in for ip(8): the three UE namespaces are plain addresses on the loopback interface.
+case "$1 $2" in
+    "netns list")
+        for imsi in 602030000000001 602040000000002 602030000000003; do echo "ueransim-${imsi}-ims-psi2"; done ;;
+    "netns exec")
+        ns="$3"; shift 3
+        [ "$1" != ip ] && exec "$@"
+        case "$ns" in
+            *602030000000001-ims*) echo "    inet 10.46.0.11/24 scope global uesimtun0" ;;
+            *602040000000002-ims*) echo "    inet 10.46.0.12/24 scope global uesimtun0" ;;
+            *602030000000003-ims*) echo "    inet 10.46.0.100/24 scope global uesimtun0" ;;
+        esac ;;
+    *) exit 1 ;;
+esac

@@ -204,6 +204,20 @@ default_tariffs() ->
             granularity_units = 1024,
             rounding_policy = <<"CEIL">>,
             created_at = Now
+        },
+        #tariff{
+            id = <<"tariff-premium-roaming-data-ims">>,
+            rate_plan_id = <<"premium-roaming">>,
+            service_type = <<"data">>,
+            destination_type = <<"roaming_vplmn">>,
+            dnn = <<"ims">>,
+            setup_charge = 0.0000,
+            unit_rate = 0.0000,
+            unit_size = 1024,
+            min_units = 1024,
+            granularity_units = 1024,
+            rounding_policy = <<"CEIL">>,
+            created_at = Now
         }
     ].
 

@@ -16,6 +16,7 @@ import os
 import sys
 import json
 import math
+import re
 import time
 import sqlite3
 import ipaddress
@@ -25,6 +26,8 @@ from socketserver import ThreadingMixIn
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
+from src.charging.models import ORIGINATING, TERMINATING, TERMINATING_SUFFIX, leg_key  # noqa: E402
+from src.charging.rating_engine import calculate_charge  # noqa: E402
 from src.charging import (
     Database, RatingEngine, BalanceManager, ReconciliationEngine,
     UsageEvent, RatedEvent, Transaction, Account, Tariff
@@ -100,6 +103,10 @@ class InvalidField(ValueError):
     """A request field is present but not a usable value (HTTP 400)."""
 
 
+MAX_QUANTITY = 1.0e15  # larger numbers lose precision; the Erlang engine has the same limit
+NUMBER_TEXT = re.compile(r"[+-]?[0-9]+(\.[0-9]+([eE][+-]?[0-9]+)?)?")
+
+
 def parse_number(body, keys, default=None, required=False, allow_zero=True):
     """Reads the first present key in ``keys`` as a finite, non-negative float.
 
@@ -111,29 +118,33 @@ def parse_number(body, keys, default=None, required=False, allow_zero=True):
         value = body.get(key)
         if value is None:
             continue
-        if isinstance(value, bool):
+        # Text must be a plain decimal; float() alone would also take "1e1", "1_0" and ".5"
+        if isinstance(value, str):
+            value = float(value) if NUMBER_TEXT.fullmatch(value.strip()) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise InvalidField(f"Invalid numeric field: {key}")
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
+        number = value
+        if not 0 <= number <= MAX_QUANTITY or (number == 0 and not allow_zero):
             raise InvalidField(f"Invalid numeric field: {key}")
-        if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
-            raise InvalidField(f"Invalid numeric field: {key}")
-        return number
+        return float(number)
     if required:
         raise InvalidField(f"Missing required field: {keys[0]}")
     return default
 
 
-def optional_text(body, key):
+def optional_text(body, key, numbers=True):
+    """The field as text, or None when it is missing or null. Ids may be sent as numbers."""
     value = body.get(key)
-    if value is None:
-        return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if numbers and isinstance(value, int) and not isinstance(value, bool):
         return str(value)
-    if not isinstance(value, str):
+    if value is not None and not isinstance(value, str):
         raise InvalidField(f"Invalid field: {key}")
-    return value or None
+    return value
+
+
+def service_type(body):
+    value = optional_text(body, "service_type", numbers=False)
+    return "voice" if value is None else value
 
 
 class ChargingApiHandler(BaseHTTPRequestHandler):
@@ -200,16 +211,17 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
     def read_json_body(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if length > 0:
-                raw = self.rfile.read(length).decode("utf-8")
-                return json.loads(raw)
-        except Exception:
-            pass
-        return {}
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        except ValueError:
+            raise InvalidField("Malformed JSON payload")
+        if not isinstance(body, dict):
+            raise InvalidField("Invalid JSON body format")
+        return body
 
     def do_GET(self):
         if not self.guard():
             return
+        balance_manager.expire_reservations()
         url_path = self.path.split("?")[0].rstrip("/")
         if not url_path:
             url_path = "/"
@@ -259,6 +271,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         if not self.guard():
             return
         try:
+            balance_manager.expire_reservations()
             self.route_post()
         except InvalidField as e:
             self.reply_error(str(e), 400)
@@ -421,8 +434,8 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def handle_rating_quote(self):
         body = self.read_json_body()
-        acc_id = body.get("account_id")
-        if not acc_id:
+        acc_id = optional_text(body, "account_id")
+        if acc_id is None:
             self.reply_error("Missing required field: account_id", 400)
             return
 
@@ -432,14 +445,13 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             return
 
         dest = body.get("destination", "domestic")
-        service = body.get("service_type", "voice")
-        dnn = body.get("dnn", "any")
-        duration = parse_number(body, ["duration", "units"], default=60.0)
+        service = service_type(body)
+        dnn = optional_text(body, "dnn", numbers=False)
+        duration = parse_number(body, ["duration", "units"], default=0.0)
 
-        # Same classification rule as the Erlang service: a subscriber whose
-        # serving PLMN differs from its home PLMN is always rated as roaming.
-        if account.serving_plmn and account.serving_plmn != account.plmn:
-            dest = "roaming_vplmn"
+        # Same classification rule as the Erlang service: the price class is where the
+        # subscriber is served. "roaming_vplmn" asks what a home subscriber would pay abroad.
+        dest = "roaming_vplmn" if account.is_roaming or dest == "roaming_vplmn" else "domestic"
 
         # Match tariff, preferring exact destination and DNN over 'any' rules
         with db.get_connection() as con:
@@ -454,16 +466,11 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             row = cur.fetchone()
 
         if not row:
-            self.reply_error("Tariff not found", 404)
+            self.reply_error("Rating failed: tariff_not_found", 400)
             return
 
         t = dict(row)
-        min_u = max(duration, float(t["min_units"]))
-        gran = float(t["granularity_units"])
-        billable = int(math.ceil(min_u / gran) * gran)
-        usage_charge = round(billable * (float(t["unit_rate"]) / float(t["unit_size"])), 4)
-        setup_charge = round(float(t["setup_charge"]), 4)
-        total_charge = round(setup_charge + usage_charge, 4)
+        billable, setup_charge, usage_charge, total_charge = calculate_charge(Tariff(**t), duration)
 
         self.reply_json({
             "account_id": account.id,
@@ -504,134 +511,189 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             "idempotent_replay": msg.startswith("Idempotent")
         })
 
-    def handle_reserve(self):
+    def read_leg_request(self, id_fields=("session_id",)):
+        """Body, session id, leg and idempotency key of a charging request."""
         body = self.read_json_body()
-        account_id = body.get("account_id")
-        session_id = optional_text(body, "session_id")
+        session_id = next((v for v in (optional_text(body, k) for k in id_fields) if v is not None), None)
+        if not session_id:
+            raise InvalidField(f"Missing required field: {' or '.join(id_fields)}")
+        if TERMINATING_SUFFIX in session_id:
+            raise InvalidField("Invalid field: session_id")
+        leg = optional_text(body, "leg")
+        if leg not in (None, ORIGINATING, TERMINATING):
+            raise InvalidField("Invalid field: leg")
+        return body, session_id, leg
+
+    def reply_refusal(self, msg):
+        """Maps a refusal of the balance manager to the status code the Erlang service uses."""
+        for text, status in (("Insufficient", 402), ("not found", 404), ("does not match", 403),
+                             ("not active", 403), ("Duplicate", 409), ("already", 409)):
+            if text in msg:
+                self.reply_error(msg, status)
+                return
+        self.reply_error(msg, 400)
+
+    def handle_reserve(self):
+        body, session_id, leg = self.read_leg_request()
+        account_id = optional_text(body, "account_id")
+        if account_id is None:
+            raise InvalidField("Missing required field: account_id")
         amount = parse_number(body, ["estimated_amount", "amount"], required=True, allow_zero=False)
-        service = body.get("service_type", "voice")
-
-        if not account_id or not session_id:
-            self.reply_error("Missing account_id or session_id", 400)
+        account = rating_engine.lookup_account_by_identifier(account_id)
+        if not account:
+            self.reply_error("Account not found", 404)
             return
 
-        ok, msg, res = balance_manager.reserve_balance(account_id, amount, session_id, service)
+        leg = leg or ORIGINATING
+        ok, msg, res = balance_manager.reserve_balance(account.id, amount, leg_key(session_id, leg),
+                                                       service_type(body))
         if not ok:
-            if "Insufficient" in msg:
-                status = 402
-            elif "not found" in msg:
-                status = 404
-            elif "Duplicate" in msg:
-                status = 409
-            else:
-                status = 400
-            self.reply_error(msg, status)
+            self.reply_refusal(msg)
             return
-
+        acc = balance_manager.get_account(account.id)
         self.reply_json({
             "reservation_id": res.id,
             "account_id": res.account_id,
-            "session_id": res.session_id,
+            "session_id": session_id,
+            "leg": leg,
             "reserved_amount": res.reserved_amount,
+            "available_balance": round(acc.balance_available, 4),
+            "reserved_balance": round(acc.balance_reserved, 4),
             "status": res.status
         })
 
-    def find_active_reservation(self, session_id):
-        with db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("SELECT * FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';", (session_id,))
-            return cur.fetchone()
-
-    def handle_consume(self):
-        body = self.read_json_body()
-        session_id = optional_text(body, "session_id")
-        actual_charge = parse_number(body, ["actual_charge", "amount"], required=True)
-
-        row = self.find_active_reservation(session_id) if session_id else None
-        if not row:
-            self.reply_error("Active reservation not found", 404)
+    def close_reservation(self, close):
+        """Shared by consume and refund: ``close(reservation, account_id)`` does the work."""
+        body, session_id, leg = self.read_leg_request()
+        account_id = optional_text(body, "account_id")
+        if account_id is None:
+            raise InvalidField("Missing required field: account_id")
+        res = balance_manager.find_reservation(leg_key(session_id, leg or ORIGINATING))
+        account = rating_engine.lookup_account_by_identifier(account_id)
+        if not res or not account:
+            self.reply_error("Account not found" if res else "Active reservation not found", 404)
             return
-
-        res_id = row["id"]
-        ok, msg, tx = balance_manager.consume_reservation(res_id, actual_charge, f"Call completed: {session_id}")
+        ok, msg, tx = close(body, res, account.id)
         if not ok:
-            self.reply_error(msg, 402 if "Insufficient" in msg else 400)
+            self.reply_refusal(msg)
             return
-
+        acc = balance_manager.get_account(account.id)
         self.reply_json({
-            "status": "CONSUMED",
             "session_id": session_id,
-            "charged_amount": actual_charge,
-            "transaction_id": tx.id if tx else ""
+            "leg": leg or ORIGINATING,
+            "account_id": acc.id,
+            "transaction_id": tx.id,
+            "available_balance": round(acc.balance_available, 4),
+            "reserved_balance": round(acc.balance_reserved, 4),
+            "consumed_balance": round(acc.balance_consumed, 4),
+            **({"status": "CONSUMED", "charged_amount": abs(tx.amount), "actual_charge": abs(tx.amount)}
+               if tx.transaction_type == "CHARGE" else
+               {"status": "RELEASED", "refunded_amount": res.reserved_amount})
         })
 
+    def handle_consume(self):
+        self.close_reservation(lambda body, res, account_id: balance_manager.consume_reservation(
+            res.id, parse_number(body, ["actual_charge", "amount"], required=True), res.session_id, account_id))
+
     def handle_refund(self):
-        body = self.read_json_body()
-        session_id = optional_text(body, "session_id")
+        self.close_reservation(lambda body, res, account_id: balance_manager.release_reservation(res.id, account_id))
 
-        row = self.find_active_reservation(session_id) if session_id else None
-        if not row:
-            self.reply_error("Active reservation not found", 404)
-            return
-
-        ok, msg, tx = balance_manager.release_reservation(row["id"])
-        if not ok:
-            self.reply_error(msg, 400)
-            return
-
-        self.reply_json({"status": "RELEASED", "session_id": session_id,
-                         "refunded_amount": row["reserved_amount"],
-                         "transaction_id": tx.id if tx else ""})
+    def resolve_payer(self, leg, account_id, caller, callee):
+        """(account, None) or (None, reason). The caller pays the originating leg, the callee the
+        terminating one. An unknown caller is refused on both: the recipient never pays instead."""
+        lookup = rating_engine.lookup_account_by_identifier
+        if caller and not lookup(caller):
+            return None, "Account not found"
+        party_id = callee if leg == TERMINATING else caller
+        party = lookup(party_id)
+        if account_id is None:
+            return (party, None) if party else (None, "Account not found")
+        account = lookup(account_id)
+        if not account:
+            return None, "Account not found"
+        if party_id and (not party or party.id != account.id):
+            return None, f"Account '{account.id}' does not match the {leg} party of this call"
+        return account, None
 
     def handle_charge_call(self):
-        body = self.read_json_body()
-        # Same request contract as the Erlang service: the Call-ID is the
-        # idempotency key and the usage quantity must be supplied explicitly.
-        session_id = optional_text(body, "session_id") or optional_text(body, "call_id")
-        if not session_id:
-            self.reply_error("Missing required field: session_id or call_id", 400)
-            return
-        duration = parse_number(body, ["duration", "duration_seconds", "units"], required=True)
+        """Bills one leg of a call, or one data session (docs/charging/charging-rules.md)."""
+        body, session_id, leg = self.read_leg_request(("session_id", "call_id"))
         account_id = optional_text(body, "account_id")
-        caller = optional_text(body, "caller")
-        callee = optional_text(body, "callee")
+        caller = optional_text(body, "caller", numbers=False)
+        callee = optional_text(body, "callee", numbers=False)
+        service = service_type(body)
+        lookup = rating_engine.lookup_account_by_identifier
 
-        event = UsageEvent(
-            id=session_id,
-            source="api",
-            service_type=body.get("service_type", "voice"),
-            caller_id=account_id or caller,
-            callee_uri=callee,
-            duration_seconds=duration
-        )
-        rated = rating_engine.rate_event(event)
+        if service != "voice":
+            leg = ORIGINATING
+        elif leg is None:
+            account, callee_acc, caller_acc = lookup(account_id), lookup(callee), lookup(caller)
+            is_callee = account and callee_acc and account.id == callee_acc.id
+            leg = TERMINATING if is_callee and not (caller_acc and caller_acc.id == account.id) else ORIGINATING
+        key = leg_key(session_id, leg)
+        payer, problem = self.resolve_payer(leg, account_id, caller, callee)
+
+        # A replay is answered from the first charge, even if the account no longer resolves.
+        previous = balance_manager.find_charge(key, payer.id if payer else None)
+        if previous:
+            self.reply_charge("EXISTING", session_id, leg, previous.account_id, abs(previous.amount), previous.id)
+            return
+        if not payer:
+            self.reply_error(problem, 403 if "does not match" in problem else 404)
+            return
+
+        quantity = parse_number(body, ["duration", "duration_seconds", "units"], required=True)
+        dnn = optional_text(body, "dnn", numbers=False)
+        hold = balance_manager.find_reservation(key)
+        hold = hold if hold and hold.status == "ACTIVE" else None
+        if hold and hold.account_id != payer.id:
+            self.reply_error("Account does not match the reservation of this session", 403)
+            return
+        if service == "data" and not dnn:
+            raise InvalidField("Missing required field: dnn")
+
+        is_data = service == "data"
+        rated = rating_engine.rate_event(UsageEvent(
+            id=key, source="api", service_type=service, leg=leg, caller_id=payer.id, callee_id=payer.id,
+            dnn=dnn, duration_seconds=0 if is_data else quantity,
+            bytes_downloaded=math.ceil(quantity) if is_data else 0))
+        if rated.rating_status == "NOT_CHARGED" or quantity == 0:
+            if hold:
+                balance_manager.release_reservation(hold.id)
+            self.reply_charge("NOT_CHARGED", session_id, leg, payer.id, 0.0, tariff_id="NONE",
+                              explanation="Not charged: unanswered or zero-length usage" if quantity == 0
+                              else rated.rating_explanation)
+            return
         if rated.rating_status != "RATED":
-            status = 404 if rated.account_id == "UNKNOWN" else 400
-            self.reply_error(rated.rejection_reason or "Rating failed", status)
+            self.reply_error(rated.rejection_reason or "Rating failed", 400)
             return
 
-        ok, msg, tx = balance_manager.debit_account(rated.account_id, rated)
+        ok, msg, tx = balance_manager.debit_account(payer.id, rated)
         if not ok:
-            self.reply_error(msg, 402 if "Insufficient" in msg else 400)
+            self.reply_refusal(msg)
             return
+        self.reply_charge("EXISTING" if msg.startswith("Idempotent") else "CHARGED", session_id, leg,
+                          tx.account_id, abs(tx.amount), tx.id, tariff_id=rated.tariff_id,
+                          destination_type=rated.destination_type, billable_units=rated.billable_units,
+                          explanation=rated.rating_explanation or "")
 
-        acc = balance_manager.get_account(rated.account_id)
-        replay = msg.startswith("Idempotent")
-        charged = abs(tx.amount) if (replay and tx) else rated.total_charge
-        self.reply_json({
-            "status": "EXISTING" if replay else "CHARGED",
+    def reply_charge(self, status, session_id, leg, account_id, charged, transaction_id=None, **details):
+        acc = balance_manager.get_account(account_id)
+        reply = {
+            "status": status,
             "session_id": session_id,
-            "account_id": rated.account_id,
+            "leg": leg,
+            "account_id": account_id,
             "charged_amount": charged,
             "total_charge": charged,
-            "tariff_id": rated.tariff_id,
-            "destination_type": rated.destination_type,
             "available_balance": round(acc.balance_available, 4),
             "consumed_balance": round(acc.balance_consumed, 4),
             "currency": acc.currency,
-            "transaction_id": tx.id if tx else "",
-            "explanation": rated.rating_explanation or ""
-        })
+            **details
+        }
+        if transaction_id:
+            reply["transaction_id"] = transaction_id
+        self.reply_json(reply)
 
     def handle_metrics(self):
         with db.get_connection() as con:

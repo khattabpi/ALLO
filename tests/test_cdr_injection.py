@@ -1,4 +1,5 @@
 """Guards for untrusted SIP text in CDRs (config and readers; no cluster needed)."""
+import json
 import os
 import re
 import subprocess
@@ -49,7 +50,9 @@ class CdrInjectionTests(unittest.TestCase):
         def run(cmd, *a, **k):
             out = ""
             if "sqlite3" in str(cmd):
-                out = "(1, 5)\n[]\n[]\n[('sip:a\"} 1\\\\x', 'sip:ue2@ims.lab', 5, 'Vo5G-SIP')]\n"
+                caller = 'sip:a"} 1\\x\nevil 1'
+                out = "\n".join(json.dumps(rows) for rows in (
+                    [[caller, "sip:ue2@ims.lab", 1, 5, 1]], [[caller, "sip:ue2@ims.lab", 5]], []))
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
         module.subprocess = types.SimpleNamespace(run=run)

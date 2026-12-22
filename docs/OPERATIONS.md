@@ -22,7 +22,7 @@ This runbook covers the end-to-end lifecycle, day-to-day operations, testing, an
 | **5G Core** | UPF (N4 PFCP) | `172.19.0.2:8805` | K8s: `open5gs` (`hostNetwork`) | UDP |
 | **5G Core** | Subscriber Store | `172.19.0.2:27017` | K8s: `open5gs` (MongoDB) | TCP |
 | **IMS Core** | Kamailio P-CSCF (SIP Proxy) | `10.46.0.1:5060` | K8s: `ims` (`hostNetwork`) | SIP / UDP |
-| **IMS Core** | RTPEngine (NG Control) | `10.46.0.1:22222` | K8s: `ims` (`hostNetwork`) | UDP |
+| **IMS Core** | RTPEngine (NG Control) | `127.0.0.1:22222` (node only) | K8s: `ims` (`hostNetwork`) | UDP |
 | **IMS Core** | RTPEngine (Media Relay) | `10.46.0.1:20000–20100`| K8s: `ims` (`hostNetwork`) | RTP / UDP |
 
 ### Subscriber & Roaming Matrix
@@ -237,6 +237,10 @@ sudo bash scripts/test-ims-call.sh custom ue1 ue3 15
 
 ### 5.2 Voice Quality Assurance & KPI Measurement (`scripts/measure-kpis.sh`)
 
+Each call type is dialled three times (`KPI_CALLS` changes this) and the call setup success rate is answered / dialled. The script exits `1` when a KPI misses its target or could not be measured. Targets: PDD < 200 ms, CST < 500 ms, CSSR 100 %, RTP loss ≤ 1 %, jitter < 20 ms, estimated MOS ≥ 4.0.
+
+`scripts/test-ims-call.sh` is the simpler "does audio flow" test: it fails when either side received less than 95 % of the RTP packets the other side sent.
+
 Measure RFC 3550 RTP jitter, packet loss, Post-Dial Delay (PDD), Call Setup Time (CST), and ITU-T G.107 MOS:
 
 ```bash
@@ -441,13 +445,12 @@ rm -f /tmp/ueransim-*.log /tmp/telecom-gui.* /tmp/erlang_charging.* /tmp/kpi-lat
 * **Symptom:** Call setup succeeds (200 OK), but RTP packet count remains 0.
 * **Resolution:** Test RTPEngine NG control port connectivity:
   ```bash
-  python3 -c "
-  import socket
-  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-  s.settimeout(2.0)
-  s.sendto(b'1234_1 d7:command4:pinge', ('10.46.0.1', 22222))
-  print(s.recvfrom(1024)[0].decode())
-  "
+  kubectl -n ims exec deploy/kamailio-pcscf -- python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2.0)
+s.sendto(b'1234_1 d7:command4:pinge', ('127.0.0.1', 22222))
+print(s.recvfrom(1024)[0].decode())"
   ```
   Expected response: `1234_1 d6:result4:ponge`.
 
@@ -479,3 +482,72 @@ its pods, because the new volumes start empty.
    it refuses to write into a CDR table that already has records.
 
 For a stopped node, run `sudo bash scripts/backup-stopped-node.sh` before starting it.
+
+### MongoDB authentication
+
+MongoDB requires a login. `start-lab.sh` generates the passwords once, into the Secret
+`open5gs/mongodb-auth`; they are never written to the repository. Open5GS uses the user
+`open5gs`, which can only read and write its own database. The scripts log in as `root`
+through `scripts/mongo-lib.sh`.
+
+**Existing cluster.** Back up first, then run `start-lab.sh` as usual. It restarts MongoDB with
+authentication on the same data and creates the two users; subscribers are not changed.
+
+```bash
+bash scripts/backup-lab.sh backup
+bash scripts/start-lab.sh
+```
+
+**Lost or replaced Secret.** The users in the data still have the old passwords, so nothing can
+log in. Create the Secret if it is missing (MongoDB cannot start without it), remove the users
+with authentication switched off for a moment, then run `start-lab.sh`, which switches it on
+again, creates them with the current Secret and restarts the functions that use it:
+
+```bash
+bash -c 'source scripts/mongo-lib.sh && mongo_ensure_secret'
+kubectl -n open5gs patch statefulset mongodb --type=json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--bind_ip_all"]}]'
+kubectl -n open5gs rollout status statefulset/mongodb
+kubectl -n open5gs exec mongodb-0 -- mongosh --quiet --eval \
+  'db.getSiblingDB("admin").dropUser("root"); db.getSiblingDB("open5gs").dropUser("open5gs")'
+bash scripts/start-lab.sh
+```
+
+### Configuration changes
+
+Run `start-lab.sh` again after editing a ConfigMap. Pods whose configuration changed are
+restarted, the others are not. After a restart of the AMF or the P-CSCF the UEs must register
+again (`sudo bash scripts/run-ue.sh all`, then a call script).
+
+### SIP passwords
+
+`init-db.py` creates the accounts on the first start only, so a changed password survives
+restarts:
+
+```bash
+kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c 'import sqlite3,sys
+c = sqlite3.connect("/etc/kamailio/db/kamailio.sqlite")
+c.execute("update subscriber set password = ? where username = ?", sys.argv[1:]); c.commit()' NEW_PASSWORD ue1
+```
+
+The call scripts register with the default password; change `UE_MAP` in them too.
+
+### Isolation of the core
+
+| Layer | What it stops |
+| :--- | :--- |
+| `ue-firewall.sh` in the UPF (`k8s/configmap.yaml`) | Subscribers reaching pods, services, the node or the host. Allowed: SIP and RTP to `10.46.0.1` from the IMS bearer, ping, and the internet |
+| `k8s/network-policies.yaml` | Pods reaching functions they do not need, for example anything except UDR, PCF and BSF reaching MongoDB |
+| Loopback binding | Anything outside the node's network reaching the RTPEngine control port |
+
+The first layer is needed because the UPF masquerades subscriber traffic: behind it the traffic
+has the node's address, and NetworkPolicies have to allow the node. NetworkPolicies also do not
+apply to the pods with `hostNetwork` (UPF, P-CSCF, RTPEngine, exporter). The address ranges are
+kind's defaults; change them in both files if your cluster uses others. The rules do not limit
+traffic between subscribers, or from subscribers to your own LAN.
+
+kind enforces NetworkPolicies from version 0.24. Check the running lab with:
+
+```bash
+sudo bash scripts/verify-isolation.sh
+```

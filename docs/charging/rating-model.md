@@ -14,6 +14,7 @@ $$\text{Call Cost} = \text{Setup Fee} + \left( \left\lceil \frac{\max(\text{Dura
 
 Where:
 - $\text{Setup Fee}$ is a fixed connection establishment charge.
+- A duration of 0 (unanswered call) costs 0, setup fee included.
 - $\text{Min Units}$ is the minimum billable interval (e.g., 1 second).
 - $\text{Granularity}$ defines increment rounding steps.
 - $\text{Rounding Policy}$ defaults to `CEIL` (standard telecom ceiling rounding).
@@ -43,34 +44,13 @@ $$\text{Data Cost} = \left\lceil \frac{\max(\text{Total Bytes}, \text{Min Bytes}
 | `tariff-roaming-data-internet` | `standard-prepaid` | `data` | `roaming_vplmn` | `internet` | `0.050 LAB` | 1 MB | 1,024 B (1 KB) | Roaming data surcharge |
 | `tariff-premium-roaming-data` | `premium-roaming` | `data` | `roaming_vplmn` | `internet` | `0.025 LAB` | 1 MB | 1,024 B (1 KB) | Discounted roaming data |
 | `tariff-roaming-data-ims` | `standard-prepaid` | `data` | `roaming_vplmn` | `ims` | `0.000 LAB` | 1 MB | 1,024 B (1 KB) | **Zero-Rated** Roaming IMS bearer |
+| `tariff-premium-roaming-data-ims` | `premium-roaming` | `data` | `roaming_vplmn` | `ims` | `0.000 LAB` | 1 MB | 1,024 B (1 KB) | **Zero-Rated** Roaming IMS bearer |
 
 ---
 
 ## 4. Destination Classification Logic
 
-The rating engine determines `destination_type` (`domestic` vs `roaming_vplmn`) by comparing the subscriber's Home PLMN (`account.plmn`) against their active Serving / Visited PLMN (`account.serving_plmn` or `event.origin_plmn`):
-
-$$\text{Roaming Originating Call: } \text{account.serving\_plmn} \neq \text{account.plmn} \implies \text{destination\_type} = \text{roaming\_vplmn}$$
-
-$$\text{Roaming Terminating Call: } \text{callee\_account.serving\_plmn} \neq \text{callee\_account.plmn} \implies \text{destination\_type} = \text{roaming\_vplmn}$$
-
-```mermaid
-flowchart TD
-    START([Incoming Usage Event]) --> SVC{Service Type?}
-    
-    SVC -->|Voice| ORIG_CHECK{Caller Serving PLMN != Home PLMN?}
-    ORIG_CHECK -->|Yes e.g. VPLMN 218/90| ROAM[Destination: roaming_vplmn]
-    ORIG_CHECK -->|No / Domestic| CALLEE{Callee Serving PLMN != Home PLMN?}
-    CALLEE -->|Yes e.g. UE3 in VPLMN 218/90| ROAM
-    CALLEE -->|No e.g. UE1 <-> UE2 / PLMN 602/03 & 602/04| DOM[Destination: domestic]
-
-    SVC -->|Data| DATA_ORIG{Serving PLMN != Home PLMN?}
-    DATA_ORIG -->|Yes e.g. VPLMN 218/90| ROAM
-    DATA_ORIG -->|No e.g. HPLMN 602/03 or 602/04| DOM
-
-    ROAM --> TARIFF[Select Tariff for Rate Plan + Service + Destination]
-    DOM --> TARIFF
-```
+The price class of a charge is `roaming_vplmn` when the **paying** subscriber is served by a network other than its home one (`serving_plmn` set and different from `plmn`), otherwise `domestic`. Where the other party is does not matter: a call has two legs, and a roaming recipient pays its own incoming leg. See [Charging Rules](charging-rules.md).
 
 ### 4.1 Roaming Voice Classification Example (UE3)
 - **Subscriber:** UE3 (`acc-ue3`)

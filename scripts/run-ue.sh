@@ -29,9 +29,7 @@ if [ "${EUID}" -ne 0 ]; then
 fi
 
 if [ ! -x "${UE_BIN}" ]; then
-    if [ -x "/home/abdulrhamn/core/UERANSIM/build/nr-ue" ]; then
-        UE_BIN="/home/abdulrhamn/core/UERANSIM/build/nr-ue"
-    elif [ -x /usr/local/bin/nr-ue ]; then
+    if [ -x /usr/local/bin/nr-ue ]; then
         UE_BIN=/usr/local/bin/nr-ue
     else
         echo "[-] Error: nr-ue binary not found at ${UE_BIN}" >&2
@@ -159,7 +157,8 @@ start_single_ue() {
 }
 
 setup_netns_dns() {
-    # Ensure known UE namespaces and any active namespaces have valid DNS config
+    # The known UE namespaces and those of a custom UE config. Other programs' namespaces keep
+    # their own DNS settings.
     local known_ns=(
         "ueransim-602030000000001-internet-psi1"
         "ueransim-602030000000001-ims-psi2"
@@ -168,7 +167,7 @@ setup_netns_dns() {
         "ueransim-602030000000003-internet-psi1"
         "ueransim-602030000000003-ims-psi2"
     )
-    for ns in "${known_ns[@]}" $(ip netns list 2>/dev/null | awk '{print $1}'); do
+    for ns in "${known_ns[@]}" $(ip netns list 2>/dev/null | awk '$1 ~ /^ueransim-/ {print $1}'); do
         mkdir -p "/etc/netns/${ns}"
         cat << 'EOF' > "/etc/netns/${ns}/resolv.conf"
 nameserver 8.8.8.8

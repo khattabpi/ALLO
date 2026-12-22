@@ -24,6 +24,8 @@ spec:
       app: open5gs-nrf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-nrf
     spec:
@@ -66,6 +68,8 @@ spec:
       app: open5gs-udr
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-udr
     spec:
@@ -74,7 +78,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-udrd", "-c", "/etc/open5gs/udr.yaml"]
           volumeMounts:
             - name: config-volume
@@ -111,6 +116,8 @@ spec:
       app: open5gs-udm
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-udm
     spec:
@@ -153,6 +160,8 @@ spec:
       app: open5gs-ausf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-ausf
     spec:
@@ -200,6 +209,8 @@ spec:
       app: open5gs-amf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-amf
     spec:
@@ -247,6 +258,8 @@ spec:
       app: open5gs-v-amf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-v-amf
     spec:
@@ -292,6 +305,8 @@ spec:
       app: open5gs-smf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-smf
     spec:
@@ -337,6 +352,8 @@ spec:
       app: open5gs-v-smf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-v-smf
     spec:
@@ -379,6 +396,8 @@ spec:
       app: open5gs-pcf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-pcf
     spec:
@@ -387,7 +406,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-pcfd", "-c", "/etc/open5gs/pcf.yaml"]
           volumeMounts:
             - name: config-volume
@@ -424,6 +444,8 @@ spec:
       app: open5gs-bsf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-bsf
     spec:
@@ -432,7 +454,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-bsfd", "-c", "/etc/open5gs/bsf.yaml"]
           volumeMounts:
             - name: config-volume

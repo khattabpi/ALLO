@@ -5,6 +5,28 @@ Data models and type definitions for the Telecom Rating Engine & Balance Managem
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
 import datetime
+import math
+
+# A call has two legs, billed separately (docs/charging/charging-rules.md). The session
+# id is the key of the originating leg. '#' cannot appear in a SIP Call-ID, so the key of
+# a terminating leg never equals the Call-ID of another call.
+ORIGINATING = "originating"
+TERMINATING = "terminating"
+TERMINATING_SUFFIX = "#terminating"
+
+
+def round4(value: float) -> float:
+    """Rounds money to 4 decimals, halves away from zero, exactly as the Erlang engine does.
+    The built-in round() works on the exact binary value and can differ by 0.0001."""
+    scaled = abs(value) * 10000.0
+    whole = math.floor(scaled)
+    rounded = (whole + 1 if scaled - whole >= 0.5 else whole) / 10000.0
+    return -rounded if value < 0 and rounded else rounded
+
+
+def leg_key(session_id: str, leg: str = ORIGINATING) -> str:
+    return session_id + TERMINATING_SUFFIX if leg == TERMINATING else session_id
+
 
 @dataclass
 class Account:
@@ -23,6 +45,10 @@ class Account:
     serving_plmn: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.datetime.utcnow().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.datetime.utcnow().isoformat())
+
+    @property
+    def is_roaming(self) -> bool:
+        return bool(self.serving_plmn) and self.serving_plmn != self.plmn
 
     @property
     def total_balance(self) -> float:
@@ -60,7 +86,6 @@ class UsageEvent:
     caller_uri: Optional[str] = None
     callee_uri: Optional[str] = None
     origin_plmn: Optional[str] = None
-    destination_plmn: Optional[str] = None
     dnn: Optional[str] = None
     duration_seconds: float = 0.0
     bytes_uploaded: int = 0
@@ -70,6 +95,7 @@ class UsageEvent:
     end_time: Optional[str] = None
     sip_code: Optional[int] = None
     sip_reason: Optional[str] = None
+    leg: str = ORIGINATING   # which side of a call is billed
 
 @dataclass
 class RatedEvent:
@@ -85,7 +111,7 @@ class RatedEvent:
     duration_charge: float
     total_charge: float
     currency: str
-    rating_status: str       # RATED, REJECTED, INSUFFICIENT_BALANCE, DUPLICATE_IGNORED
+    rating_status: str       # RATED, NOT_CHARGED, REJECTED, INSUFFICIENT_BALANCE, DUPLICATE_IGNORED
     usage_source: str = "kamailio_cdr"
     rejection_reason: Optional[str] = None
     rating_explanation: Optional[str] = None

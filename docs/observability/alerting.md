@@ -58,37 +58,49 @@ All alert definitions conform to standardized labels and annotations:
 
 ## 3. Declarative Alert Rules Registry
 
-All 21 alert rules are declaratively managed in [`k8s/monitoring/prometheus-alert-rules.yaml`](file:///home/abdulrhamn/5G-IMS-Lab/k8s/monitoring/prometheus-alert-rules.yaml):
+All 16 alert rules are declaratively managed in [`k8s/monitoring/prometheus-alert-rules.yaml`](../../k8s/monitoring/prometheus-alert-rules.yaml):
 
 | Alert Name | Severity | Group / Layer | PromQL Condition | Operational Meaning |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Open5gsCorePodsDegraded`** | `critical` | `telecom_infra_alerts` | `sum(k8s_infra_pod_ready{namespace="open5gs"}) < 12` | One or more 5G Core Network Functions are missing or NotReady |
-| **`ImsCorePodsDegraded`** | `critical` | `telecom_infra_alerts` | `sum(k8s_infra_pod_ready{namespace="ims"}) < 4` | One or more Kamailio IMS or RTPEngine pods are down |
-| **`K8sPodNotReady`** | `critical` | `telecom_infra_alerts` | `k8s_infra_pod_ready == 0` | Specific Kubernetes pod is in NotReady / CrashLoop state |
-| **`TelecomExporterDown`** | `critical` | `telecom_infra_alerts` | `up{job="telecom-exporter"} == 0` | Telemetry exporter endpoint unreachable |
-| **`PrometheusScrapeFailed`** | `critical` | `telecom_infra_alerts` | `up{job="prometheus"} == 0` | Prometheus self-monitoring target failed |
-| **`Open5gsRegisteredUeDrop`**| `critical` | `telecom_5g_core_alerts` | `open5gs_5gc_registered_ues < 1` | Registered UEs dropped to 0 for a specific PLMN |
-| **`Open5gsPduSessionInactive`**| `critical` | `telecom_5g_core_alerts` | `open5gs_5gc_active_pdu_sessions == 0` | Dual PDU session failed or terminated for a UE |
-| **`Open5gsNgapN2Failure`** | `critical` | `telecom_5g_core_alerts` | `open5gs_5gc_ngap_n2_associations == 0` | gNodeB lost N2 SCTP association to AMF |
-| **`Open5gsPfcpN4Failure`** | `critical` | `telecom_5g_core_alerts` | `open5gs_5gc_pfcp_n4_status == 0` | SMF lost N4 PFCP association to UPF |
-| **`ImsSipServerDown`** | `critical` | `telecom_ims_sip_alerts` | `ims_sip_server_status == 0` | P/I/S-CSCF SIP probe failed (OPTIONS / socket timeout) |
-| **`ImsSubscriberUnregistered`**| `warning` | `telecom_ims_sip_alerts` | `ims_sip_subscriber_reg_status == 0` | Specific UE AoR unregistered in S-CSCF USRLOC |
-| **`ImsRegisteredSubscribersLow`**| `warning` | `telecom_ims_sip_alerts`| `ims_sip_registered_subscribers < 3` | Active IMS registrations below expected baseline of 3 |
-| **`RtpEngineControlDown`** | `critical` | `telecom_rtp_media_alerts`| `ims_rtp_proxy_status == 0` | RTPEngine NG UDP control socket :22222 unreachable |
-| **`QoEMosDegraded`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_mos_estimated < 4.0` | Voice Quality estimated MOS dropped below 4.0 |
-| **`QoECssrLow`** | `critical` | `telecom_service_assurance_alerts` | `qoe_telecom_cssr_percent < 99.0` | Call Setup Success Rate dropped below 99% SLA |
-| **`QoEPacketLossHigh`** | `critical` | `telecom_service_assurance_alerts` | `qoe_telecom_packet_loss_ratio > 0.01` | RTP packet loss ratio exceeded 1.0% |
-| **`QoEPddHigh`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_pdd_seconds > 0.200` | Post-Dial Delay exceeded 200ms threshold |
-| **`QoEJitterHigh`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_jitter_ms > 20.0` | RFC 3550 RTP jitter exceeded 20ms threshold |
-| **`RoamingUeDetached`** | `critical` | `telecom_roaming_alerts` | `roaming_ue_attached_status == 0` | UE3 detached from Visited PLMN 218/90 |
-| **`RoamingLboUserPlaneDown`**| `critical`| `telecom_roaming_alerts` | `roaming_lbo_user_plane_status == 0` | Local Breakout (LBO) VUPF data path unreachable |
-| **`RoamingSuccessRateLow`** | `critical` | `telecom_roaming_alerts` | `roaming_inter_plmn_success_rate < 99.0` | Inter-PLMN roaming voice call completion rate $< 99\%$ |
+| **`Open5gsCorePodsDegraded`** | `critical` | `telecom_infra_alerts` | `(sum(k8s_infra_pod_ready{namespace="open5gs"}) or vector(0)) < 12` | Fewer than 12 ready 5G core pods, or none can be listed |
+| **`ImsCorePodsDegraded`** | `critical` | `telecom_infra_alerts` | `(sum(k8s_infra_pod_ready{namespace="ims"}) or vector(0)) < 4` | Fewer than 4 ready IMS / RTPEngine pods, or none can be listed |
+| **`K8sPodNotReady`** | `critical` | `telecom_infra_alerts` | `k8s_infra_pod_ready == 0` | One pod is not ready |
+| **`TelecomExporterDown`** | `critical` | `telecom_infra_alerts` | `up{job="telecom-exporter"} == 0` | Prometheus cannot scrape the exporter |
+| **`PrometheusScrapeFailed`** | `critical` | `telecom_infra_alerts` | `up{job="prometheus"} == 0` | Prometheus runs but cannot scrape itself. It cannot report that Prometheus is down |
+| **`Open5gsNfDown`** | `critical` | `telecom_5g_core_alerts` | `open5gs_5gc_nf_status == 0` | The deployment of one 5G core function has no ready replica |
+| **`ImsSipServerDown`** | `critical` | `telecom_ims_sip_alerts` | `ims_sip_server_status == 0` | P-CSCF does not answer SIP OPTIONS, or an I-/S-CSCF pod is not ready |
+| **`ImsSubscriberUnregistered`** | `warning` | `telecom_ims_sip_alerts` | `ims_sip_subscriber_reg_status == 0` | One subscriber has no registration in the S-CSCF |
+| **`ImsRegisteredSubscribersLow`** | `warning` | `telecom_ims_sip_alerts` | `ims_sip_registered_subscribers < 3` | Fewer than 3 active IMS registrations |
+| **`RtpEngineControlDown`** | `critical` | `telecom_rtp_media_alerts` | `ims_rtp_proxy_status == 0` | RTPEngine does not answer the control ping |
+| **`QoEMosDegraded`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_mos_estimated < 4.0` | Estimated MOS of the last measurement below 4.0 |
+| **`QoECssrLow`** | `critical` | `telecom_service_assurance_alerts` | `qoe_telecom_cssr_percent < 99.0` | Fewer than 99 % of the last measured calls were answered |
+| **`QoEPacketLossHigh`** | `critical` | `telecom_service_assurance_alerts` | `qoe_telecom_packet_loss_ratio > 0.01` | More than 1 % RTP loss in the last measurement |
+| **`QoEPddHigh`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_pdd_seconds > 0.200` | Post-dial delay above 200 ms in the last measurement |
+| **`QoEJitterHigh`** | `warning` | `telecom_service_assurance_alerts` | `qoe_telecom_jitter_ms > 20.0` | RTP jitter above 20 ms in the last measurement |
+| **`RoamingUeDetached`** | `critical` | `telecom_roaming_alerts` | `ims_sip_subscriber_reg_status{ue_id="ue3"} == 0` | UE3 has no IMS registration, which it makes over its roaming PDU session |
+
+Every rule uses a value the default deployment measures; `tests/test_exporter_configmap_sync.py` checks this and that the table is complete. The five QoE rules have data for one hour after `scripts/measure-kpis.sh` has run, and none before.
+
+### Removed rules
+
+These rules used a constant or a value derived from one, so they could never fire. Their metrics are still exported and marked in the `# HELP` text.
+
+| Removed rule | Why it could not fire | What would be needed |
+| :--- | :--- | :--- |
+| `Open5gsRegisteredUeDrop`, `Open5gsPduSessionInactive`, `Open5gsPfcpN4Failure` | The exporter publishes fixed scenario values | The metrics endpoints of the AMF and SMF |
+| `Open5gsNgapN2Failure` | The gNB log is on the host, out of the pod's reach, so a fixed `1` is published | The AMF metrics endpoint |
+| `RoamingLboUserPlaneDown`, `RoamingSuccessRateLow` | Fixed scenario values. Roaming call success is covered by `QoECssrLow` | A probe through the visited user plane |
+| `ChargingReconciliationFailed`, `ChargingActiveAccountsZero`, `ChargingInsufficientBalanceSpike` | Fixed values; the charging service listens on the host's loopback address | Scraping the charging service |
+| `ChargingBalanceIntegrityFailure` | The balance is derived from CDRs and never published below 0 | Scraping the charging service |
+| `ChargingUnratedUsageHigh` | Both sides of the subtraction came from the same CDR count | Scraping the charging service |
+
+Until then, check these by hand with `scripts/rating-engine.py reconcile` and `scripts/verify-lab.sh`.
 
 ---
 
 ## 4. Alertmanager Deployment & Routing
 
-- **Manifest:** [`k8s/monitoring/alertmanager.yaml`](file:///home/abdulrhamn/5G-IMS-Lab/k8s/monitoring/alertmanager.yaml)
+- **Manifest:** [`k8s/monitoring/alertmanager.yaml`](../../k8s/monitoring/alertmanager.yaml)
 - **Image:** `prom/alertmanager:v0.25.0`
 - **Service:** `NodePort: 30093` (`9093/TCP`)
 - **Routing:** Grouping by `['alertname', 'component', 'layer']`, `group_wait: 5s`, `group_interval: 10s`, `repeat_interval: 1h`.
@@ -133,11 +145,11 @@ Execute the dedicated verification suite:
 2. Declarative Alert Rules Provisioning across Domains
   [✓] [ALERT-07] Alert Rule Groups: 6 alert rule groups loaded in Prometheus
   [✓] [ALERT-08] Infra Alert Rules: Open5gsCorePodsDegraded, ImsCorePodsDegraded, TelecomExporterDown active
-  [✓] [ALERT-09] 5G Core Alert Rules: Open5gsRegisteredUeDrop, Open5gsPduSessionInactive, Open5gsNgapN2Failure active
+  [✓] [ALERT-09] 5G Core Alert Rules: Open5gsNfDown active
   [✓] [ALERT-10] IMS / SIP Alert Rules: ImsSipServerDown, ImsSubscriberUnregistered, ImsRegisteredSubscribersLow active
   [✓] [ALERT-11] RTP Media Alert Rules: RtpEngineControlDown active
   [✓] [ALERT-12] QoE Service Assurance Alert Rules: QoEMosDegraded, QoECssrLow, QoEPacketLossHigh active
-  [✓] [ALERT-13] Roaming Alert Rules: RoamingUeDetached, RoamingLboUserPlaneDown, RoamingSuccessRateLow active
+  [✓] [ALERT-13] Roaming Alert Rules: RoamingUeDetached active
 
 3. Fault Injection & Incident Lifecycle Validation
   [✓] [ALERT-14] Steady-State Baseline: 0 active firing alerts under normal operation

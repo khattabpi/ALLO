@@ -54,6 +54,8 @@ stop() ->
 %%====================================================================
 
 init([Port]) ->
+    %% Without this, a shutdown skips terminate/2 and leaves the listener open
+    process_flag(trap_exit, true),
     ListenerRef = charging_http_listener,
     Dispatch = cowboy_router:compile([
         {'_', [
@@ -72,7 +74,7 @@ init([Port]) ->
             {stop, BindError};
         {ok, IP} ->
             TransportOpts = [{port, Port}, {ip, IP}] ++ [inet6 || tuple_size(IP) =:= 8],
-            case cowboy:start_clear(ListenerRef, TransportOpts, #{env => #{dispatch => Dispatch}}) of
+            case start_listener(ListenerRef, TransportOpts, #{env => #{dispatch => Dispatch}}, 20) of
                 {ok, _Pid} ->
                     logger:info("[charging_http] Cowboy HTTP listener running on ~s:~p",
                                 [inet:ntoa(IP), Port]),
@@ -81,6 +83,16 @@ init([Port]) ->
                     logger:error("[charging_http] Failed to start Cowboy on port ~p: ~p", [Port, Reason]),
                     {stop, Reason}
             end
+    end.
+
+%% After a crash the old socket may take a moment to close, so a busy port is retried for 1 s.
+start_listener(Ref, TransportOpts, ProtocolOpts, Retries) ->
+    case cowboy:start_clear(Ref, TransportOpts, ProtocolOpts) of
+        {error, eaddrinuse} when Retries > 0 ->
+            timer:sleep(50),
+            start_listener(Ref, TransportOpts, ProtocolOpts, Retries - 1);
+        Result ->
+            Result
     end.
 
 %% Listen address. The API is unauthenticated (anyone who can reach it can credit

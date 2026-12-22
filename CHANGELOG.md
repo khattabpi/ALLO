@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Subscribers can no longer reach the core. The UPF drops their traffic to pods, services, the node and the host before its NAT; only SIP, RTP, ping and the internet are left. NetworkPolicies limit the traffic between pods. `scripts/verify-isolation.sh` checks both on the running lab.
+- MongoDB requires a login, with passwords generated into a Kubernetes Secret. `start-lab.sh` migrates existing data; see "MongoDB authentication" in `docs/OPERATIONS.md`.
+- The RTPEngine control port listens on the loopback address of the node only, and its Service is gone.
 - Grafana: random admin password from a Secret instead of `admin`, anonymous role `Viewer` instead of `Admin`. AMFs no longer offer NEA0/NIA0. New clusters do not publish PFCP and bind N2 to loopback. The exporter uses its own service account (exec limited to the `ims` namespace) instead of the cluster `admin.conf`, without `hostPID`.
 - IMS: the P-CSCF rejects requests whose From identity did not register from that UE address, and the S-CSCF routes every leg through the P-CSCF, closing caller spoofing and P-CSCF bypass. UEs must re-register after a P-CSCF restart.
 - S-CSCF: SIP header values are escaped for SQLite (doubled quotes) in the CDR `INSERT`; a crafted Call-ID or From-tag could forge CDRs or copy a subscriber's SIP password into one. CDR text is also no longer pasted into Python source run as root (`collect-charging-records.sh`), into GUI HTML, or unescaped into exporter labels.
@@ -17,8 +20,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control Center: state-changing POSTs require a per-process CSRF token (`X-CSRF-Token`, served to the page and by `GET /api/csrf-token`), a same-origin `Origin`/`Referer`/`Sec-Fetch-Site` and a JSON body; every request requires an allowed `Host` (DNS rebinding); pages cannot be framed. A non-loopback `GUI_HOST` is refused unless `GUI_ALLOW_REMOTE=1`.
 - Charging API (Erlang and Python fallback): listens on `127.0.0.1` by default instead of all interfaces; a non-loopback `CHARGING_HOST` requires `CHARGING_ALLOW_REMOTE=1`. Cross-site browser requests (`Origin`, `Sec-Fetch-Site`), unknown `Host` headers and non-JSON bodies are rejected, so a web page can no longer credit accounts or call `/v1/fault/simulate`. The Python fallback no longer sends `Access-Control-Allow-Origin: *`.
 
+### Changed
+- Roaming billing: a call is billed per leg. A home caller now pays the domestic rate even when the recipient roams, and the roaming recipient pays its own incoming leg. Before, Erlang charged only UE3 and Python charged the caller the roaming rate. Rules in `docs/charging/charging-rules.md`; `tests/charging-cases.json` runs against both engines. Calls already rated are not billed again.
+- `test-ims-call.sh` fails when either side received less than 95 % of the RTP packets sent; before, a call without any audio passed. `verify-lab.sh` and `validate-ims-call.sh` report the measured packets instead of a fixed "25/25 (0% loss)".
+- `measure-kpis.sh` dials each call type three times, computes the call success rate from the results (it was fixed at 100 %) and exits `1` when a KPI fails.
+- QoE metrics, including MOS, have no data unless they were measured in the last hour; the exporter used to publish 4.40. The GUI shows "No data". `measure-kpis.sh` now delivers its result to the in-cluster exporter.
+- Alerting: 11 rules that could never fire are removed, `RoamingUeDetached` uses a measured value, and `Open5gsNfDown` is new. 16 rules remain; see `docs/observability/alerting.md`.
+- Charging API: `consume` and `refund` on a closed reservation return `409`, and data events require a `dnn`.
+
 ### Fixed
+- Charging: reserve + event + consume billed one session twice; the Python reconciliation did not notice. An unknown caller's call was charged to the recipient. `consume`/`refund` accepted another account. Inactive accounts were charged. Reservations never expired. A numeric top-up `reference_id` was credited on every retry (Erlang). Zero-second calls cost 0.07 (Erlang).
+- Charging: the Python API rejected every data event, and UE3 had no tariff for the IMS bearer (`tariff-premium-roaming-data-ims`, zero-rated like the others).
+- Charging: with the Python service, `rate-cdrs` billed calls again that the call script had already reported. A roaming leg charged under the plain Call-ID by an older version could be billed again through reserve and consume. The two engines differed by 0.0001 on some data charges and treated empty, `null` and odd numeric fields differently.
+- S-CSCF: the CDR stores one identity per subscriber. A caller could dial a recipient under another spelling, and the call was then not billed correctly. An answered call shorter than a second is recorded as 1 s instead of 0 (unanswered).
+- `test-ims-call.sh` ignored charging errors, and did not report an answered call whose BYE got no reply.
+- `verify-lab.sh` and `verify-rating.sh`: the N2, N3, N4, CDR and rating checks could pass without checking anything. They now look at the running functions and at the CDRs of the calls made in the same run.
+- S-CSCF: a changed SIP password was reset to the default at every restart. A repeated BYE wrote a second CDR, and a BYE of an unknown dialog (after an S-CSCF restart) wrote one with a duration counted from 1970.
+- Control Center: hanging up always reported success; it now reports the result of the call script. The Type column of the revenue table was empty, the search used field names that the API does not return, a call showed only the caller's charge, and a JSON body that is not an object closed the connection or started a default call (now `400`).
+- `run-ue.sh` replaced the DNS settings of every network namespace on the host, and both run scripts looked for UERANSIM in another person's home directory.
+- Pods kept running with their old configuration after a ConfigMap change; `start-lab.sh` now restarts those that use it.
+- The Call-IDs of the call scripts repeated (after 28 hours, or 100 seconds in `measure-kpis.sh`), and a call with a known Call-ID is not billed again.
+- `test-ims-call.sh` and `measure-kpis.sh` could decide that running UEs were missing (`grep -q` with `pipefail`) and restart all of them.
+- Exporter: calls to UE1 were missing from the call and revenue totals, and UE3 calls were priced with the standard roaming rate.
 - Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
+- Erlang charging: the HTTP listener stayed open when the service stopped, and a restart could fail because its own port was still in use.
 - Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.
 - Erlang charging: a non-numeric `actual_charge` was treated as 0 (full refund); a missing `duration` was charged as 10 s; negative durations were billed. All are rejected now.
 - Python charging: concurrent requests lost balance updates and charged one usage event several times. Balance mutations run in `BEGIN IMMEDIATE` transactions.
@@ -29,9 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control Center: the overview is `OPERATIONAL` only when the charging service and every reported 5GC NF are up; per-call RTP packet/loss figures and topology NF states are no longer invented; the reconciliation toast reports the real anomaly count.
 - `ChargingUnratedUsageHigh` alert used an invalid one-to-one `on()` match.
 
+### Removed
+- `package.json` and `package-lock.json`: the GUI is plain JavaScript and never used the React packages in them.
+
 ### Added
 - Persistent volumes for MongoDB and the S-CSCF CDR database. `start-lab.sh` refuses to migrate an existing cluster until a backup is confirmed, and no longer rewrites existing subscribers. `scripts/backup-stopped-node.sh` backs up a stopped kind node.
 - `scripts/backup-lab.sh`: back up MongoDB, S-CSCF CDRs and the Python charging database, verify a backup, and re-insert missing subscribers without changing existing ones.
+- `k8s/ims/Dockerfile` for the `ims-node` image, which existed only as a snippet in the README.
 - GitHub Actions workflow for the offline tests.
 - `tests/` Python unittest suite and the `charging_robustness_tests` / `charging_security_tests` EUnit modules.
 - `scripts/sync-exporter-configmap.py` to regenerate or check the exporter ConfigMap.

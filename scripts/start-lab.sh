@@ -17,6 +17,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=mongo-lib.sh
+source "${SCRIPT_DIR}/mongo-lib.sh"
+
 # --- Config -----------------------------------------------------------------
 CLUSTER_NAME="open5gs-cluster"
 NODE_CONTAINER="${CLUSTER_NAME}-control-plane"
@@ -142,23 +145,43 @@ check_storage_migration() {
   exit 1
 }
 
+# apply_workload MANIFEST CONFIG_FILE...
+# Pods do not notice a changed ConfigMap. The hash of its file is part of the pod template, so
+# a changed file restarts the pods that use it and an unchanged one restarts nothing.
+apply_workload() {
+  local hash
+  hash="$(cat "${@:2}" | sha256sum | cut -c1-16)"
+  sed "s/CONFIG_HASH/${hash}/" "$1" | kubectl apply -f -
+}
+
 # --- 5. Apply manifests ----------------------------------------------------
 apply_manifests() {
   log "Applying Open5GS 5GC manifests in ${REPO_ROOT}/k8s/..."
   kubectl apply -f "${REPO_ROOT}/k8s/namespace.yaml"
-  kubectl apply -f "${REPO_ROOT}/k8s/mongodb.yaml"
+  mongo_ensure_secret
+  # MongoDB and its clients read the passwords at start, so a new Secret must restart them too
+  local secret
+  secret="$(mktemp)"
+  kubectl -n "${NAMESPACE}" get secret mongodb-auth -o jsonpath='{.metadata.uid} {.metadata.resourceVersion}' >"${secret}"
+  apply_workload "${REPO_ROOT}/k8s/mongodb.yaml" "${secret}"
+  kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
+  mongo_ensure_users
   kubectl apply -f "${REPO_ROOT}/k8s/configmap.yaml"
-  kubectl apply -f "${REPO_ROOT}/k8s/control-plane.yaml"
-  kubectl apply -f "${REPO_ROOT}/k8s/upf.yaml"
+  apply_workload "${REPO_ROOT}/k8s/control-plane.yaml" "${REPO_ROOT}/k8s/configmap.yaml" "${secret}"
+  rm -f "${secret}"
+  apply_workload "${REPO_ROOT}/k8s/upf.yaml" "${REPO_ROOT}/k8s/configmap.yaml"
 
   if [ -d "${REPO_ROOT}/k8s/ims" ]; then
     log "Applying Kamailio IMS manifests in ${REPO_ROOT}/k8s/ims/..."
     kubectl apply -f "${REPO_ROOT}/k8s/ims/namespace.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/configmap.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/rtpengine.yaml"
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/scscf.yaml"
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/icscf.yaml"
-    kubectl apply -f "${REPO_ROOT}/k8s/ims/pcscf.yaml"
+    # Older versions had a Service for the control port, which is now loopback only
+    kubectl -n "${IMS_NAMESPACE}" delete service rtpengine --ignore-not-found
+    local cscf
+    for cscf in scscf icscf pcscf; do
+      apply_workload "${REPO_ROOT}/k8s/ims/${cscf}.yaml" "${REPO_ROOT}/k8s/ims/configmap.yaml"
+    done
   fi
 
   if [ -d "${REPO_ROOT}/k8s/monitoring" ]; then
@@ -169,21 +192,26 @@ apply_manifests() {
       head -c 24 /dev/urandom | base64 | tr -d '\n/+=' \
         | kubectl -n monitoring create secret generic grafana-admin --from-file=password=/dev/stdin
     fi
-    kubectl apply -f "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
+    apply_workload "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml" "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"
     fi
     if [ -f "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml" ]; then
-      kubectl apply -f "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml"
+      apply_workload "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml" "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml"
     fi
-    kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus.yaml"
+    apply_workload "${REPO_ROOT}/k8s/monitoring/prometheus.yaml" "${REPO_ROOT}/k8s/monitoring/prometheus.yaml" "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml"
     fi
     if [ -f "${REPO_ROOT}/k8s/monitoring/grafana.yaml" ]; then
-      kubectl apply -f "${REPO_ROOT}/k8s/monitoring/grafana.yaml"
+      apply_workload "${REPO_ROOT}/k8s/monitoring/grafana.yaml" "${REPO_ROOT}/k8s/monitoring/grafana.yaml" "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml"
     fi
   fi
+}
+
+# --- Network policies: last, when every namespace exists ---------------------
+apply_network_policies() {
+  kubectl apply -f "${REPO_ROOT}/k8s/network-policies.yaml"
 }
 
 # --- 6. Wait for pods -------------------------------------------------------
@@ -191,7 +219,7 @@ wait_for_pods() {
   log "Waiting for deployments and statefulsets in namespace '${NAMESPACE}' to become Ready..."
   kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
   local dep
-  for dep in open5gs-nrf open5gs-udr open5gs-udm open5gs-ausf open5gs-amf open5gs-smf open5gs-pcf open5gs-bsf open5gs-upf; do
+  for dep in open5gs-nrf open5gs-udr open5gs-udm open5gs-ausf open5gs-amf open5gs-v-amf open5gs-smf open5gs-v-smf open5gs-pcf open5gs-bsf open5gs-upf; do
     kubectl -n "${NAMESPACE}" rollout status "deployment/${dep}" --timeout="${POD_WAIT_TIMEOUT}"
   done
   pass "All Open5GS control-plane and user-plane deployments are Ready."
@@ -222,7 +250,7 @@ provision_subscriber() {
   fi
   # add-subscriber.sh rewrites existing records, so run it only on an empty database
   local count
-  count=$(kubectl -n open5gs exec mongodb-0 -- mongosh --quiet open5gs --eval 'db.subscribers.countDocuments()')
+  count=$(mongo_eval 'db.getSiblingDB("open5gs").subscribers.countDocuments()')
   if [[ "${count}" != "0" ]]; then
     log "MongoDB already has ${count} subscriber(s); leaving them unchanged."
     return 0
@@ -265,6 +293,7 @@ print_status() {
   echo
   log "To verify full end-to-end lab health:"
   echo "    sudo bash scripts/verify-lab.sh"
+  echo "    sudo bash scripts/verify-isolation.sh"
   echo
 }
 
@@ -275,6 +304,7 @@ main() {
   preload_images
   check_storage_migration
   apply_manifests
+  apply_network_policies
   wait_for_pods
   provision_subscriber
   print_status

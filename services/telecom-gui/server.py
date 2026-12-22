@@ -57,6 +57,8 @@ ACTIVE_CALL_META = {}
 # is ever stored in the repository or placed on a command line.
 SUDO_PASSWORD = os.environ.pop("ALLO_SUDO_PASSWORD", None) or None  # not inherited by child processes
 STOP_CALL_FLAG = "/tmp/stop_ims_call.flag"
+HANGUP_TIMEOUT = 15.0  # seconds for the BYE, the result check and the billing
+CALL_STATUS_FILE = "/tmp/active_call_status.json"  # written by test-ims-call.sh
 VALID_UES = ("1", "2", "3")
 MAX_CALL_SECONDS = 3600
 
@@ -297,6 +299,28 @@ def mos_rating(mos):
     return "Poor"
 
 
+def parse_call_output(stdout):
+    """What test-ims-call.sh printed about a call: one charge per billed leg and the received RTP."""
+    legs = re.findall(r"Charging, (\w+) leg \(([\w-]+)\):(?:\x1b\[0m)?\s*\n"
+                      r"\s*Status: \w+ \| Rated Charge: ([0-9.]+) LAB \(([^)]+)\)\s*\n"
+                      r"\s*Balance Available: ([0-9.]+) LAB .*?Tx: ([\w-]+)", stdout)
+    charges = [{"leg": leg, "account_id": account, "amount": float(amount), "tariff_id": tariff,
+                "available_balance": float(available), "transaction_id": tx}
+               for leg, account, amount, tariff, available, tx in legs]
+    rtp = [{"direction": d, "received": int(r), "sent": int(s)}
+           for d, r, s in re.findall(r"RTP (ue\d -> ue\d): received (\d+)/(\d+) packets", stdout)]
+    duration = re.search(r"Duration:\s*([0-9.]+)s", stdout)
+    return {
+        "elapsed_seconds": float(duration.group(1)) if duration else None,
+        "rated_charge": round(sum(c["amount"] for c in charges), 4),
+        "tariff_id": ", ".join(c["tariff_id"] for c in charges) or "N/A",
+        "transaction_id": ", ".join(c["transaction_id"] for c in charges) or "N/A",
+        "new_available_balance": charges[0]["available_balance"] if charges else None,
+        "charges": charges,
+        "rtp": rtp,
+    }
+
+
 def get_netns_stats(imsi, dnn, psi):
     """Fetch real byte/packet counters for a UE TUN interface in network namespace.
 
@@ -499,14 +523,16 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         self.reply_json({"error": True, "message": message, "status": status}, status=status)
 
     def read_json_body(self):
+        """The request's JSON object ({} for an empty body), or None after answering 400."""
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if length > 0:
-                raw = self.rfile.read(length).decode("utf-8")
-                return json.loads(raw)
-        except Exception:
-            pass
-        return {}
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        except (ValueError, RecursionError):
+            body = None
+        if not isinstance(body, dict):
+            self.reply_error("The request body must be a JSON object", status=400)
+            return None
+        return body
 
     def do_GET(self):
         if not self.guard():
@@ -648,7 +674,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 "pcscf": "10.46.0.1:5060",
                 "icscf": "kamailio-icscf.ims.svc.cluster.local:5060",
                 "scscf": "kamailio-scscf.ims.svc.cluster.local:5060",
-                "rtpengine": "10.46.0.1:22222"
+                "rtpengine": "127.0.0.1:22222 (node)"
             },
             "subscribers": {
                 "total": len(UE_CONFIGS),
@@ -772,19 +798,19 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
         # Get all transactions from all accounts to cross-reference call rating
         accounts_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=2.0)
-        tx_by_callid = {}
+        charges_by_key = {}
         for acc in accounts_data.get("accounts", []):
             acc_id = acc.get("account_id")
             tx_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts/{acc_id}/transactions", timeout=1.5)
             for tx in tx_data.get("transactions", []):
-                ref = tx.get("reference_id", "")
-                if ref:
-                    tx_by_callid[ref] = tx
+                if tx.get("transaction_type") == "CHARGE" and tx.get("reference_id"):
+                    charges_by_key[tx["reference_id"]] = tx
 
         calls = []
         for cdr in cdrs:
             cid = cdr.get("callid", "")
-            tx = tx_by_callid.get(cid, {})
+            # One charge per billed leg; the second is what a roaming recipient paid
+            legs = [charges_by_key[k] for k in (cid, f"{cid}#terminating") if k in charges_by_key]
 
             # Roaming check
             is_roaming = ("ue3" in cdr.get("caller", "")) or ("ue3" in cdr.get("callee", ""))
@@ -810,12 +836,13 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
                 "codec": "G.711 PCMU (8000 Hz)",
                 "media_proxy": "RTPEngine on 10.46.0.1",
                 "charging": {
-                    "status": "CHARGED" if tx else "RECORDED",
-                    "transaction_id": tx.get("transaction_id", "N/A"),
-                    "account_id": tx.get("account_id", "N/A"),
-                    "charged_amount": abs(float(tx.get("amount", 0.0))),
+                    "status": "CHARGED" if legs else "RECORDED",
+                    "transaction_id": ", ".join(t["transaction_id"] for t in legs) or "N/A",
+                    "account_id": ", ".join(t["account_id"] for t in legs) or "N/A",
+                    "charged_amount": round(sum(abs(float(t["amount"])) for t in legs), 4),
                     "currency": "LAB",
-                    "description": tx.get("description", "Recorded in Kamailio S-CSCF SQLite CDR")
+                    "description": "; ".join(t.get("description") or "" for t in legs)
+                                   or "Recorded in Kamailio S-CSCF SQLite CDR"
                 }
             })
 
@@ -984,30 +1011,28 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
     def handle_action_call_status(self):
         """Return current real-time call status and metrics."""
-        status_file = "/tmp/active_call_status.json"
         st = {"active": False, "state": "IDLE"}
-        if os.path.exists(status_file):
+        if os.path.exists(CALL_STATUS_FILE):
             try:
-                with open(status_file, "r") as f:
+                with open(CALL_STATUS_FILE, "r") as f:
                     st = json.load(f)
             except:
                 pass
 
-        global ACTIVE_CALL_PROCESS
+        # A call that has ended by itself is kept: hang-up reports its result
         with ACTIVE_CALL_LOCK:
             if ACTIVE_CALL_PROCESS and ACTIVE_CALL_PROCESS.poll() is None:
                 st["active"] = True
                 if st.get("state") in ["IDLE", None]:
                     st["state"] = "CONNECTED"
-            elif ACTIVE_CALL_PROCESS and ACTIVE_CALL_PROCESS.poll() is not None:
-                if not st.get("active"):
-                    ACTIVE_CALL_PROCESS = None
 
         self.reply_json(st)
 
     def handle_action_start_call(self):
         """Start a live interactive or continuous IMS voice call."""
         body = self.read_json_body()
+        if body is None:
+            return
         caller = normalize_ue(body.get("caller", "1"))
         callee = normalize_ue(body.get("callee", "2"))
         if caller is None or callee is None:
@@ -1051,19 +1076,22 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         })
 
     def handle_action_hangup_call(self):
-        """End an active continuous IMS voice call cleanly via SIP BYE."""
+        """End the running call with a SIP BYE and report how the call script judged it."""
         try:
             run_privileged(["touch", STOP_CALL_FLAG], timeout=5.0)
         except Exception:
             pass
 
         global ACTIVE_CALL_PROCESS, ACTIVE_CALL_META
-        stdout = ""
+        stdout, success, message = "", False, "No call was running"
         with ACTIVE_CALL_LOCK:
             if ACTIVE_CALL_PROCESS:
                 try:
-                    stdout, _ = ACTIVE_CALL_PROCESS.communicate(timeout=6.0)
+                    stdout, _ = ACTIVE_CALL_PROCESS.communicate(timeout=HANGUP_TIMEOUT)
+                    success = ACTIVE_CALL_PROCESS.returncode == 0
+                    message = "Call ended and passed its checks" if success else "The call failed, see the log"
                 except subprocess.TimeoutExpired:
+                    message = "The call did not end in time and was stopped; it may not be billed"
                     for helper in ("run_callee.py", "run_caller.py"):
                         try:
                             run_privileged(["pkill", "-9", "-f", helper], timeout=5.0)
@@ -1074,34 +1102,17 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
 
         # Clean active status
         try:
-            with open("/tmp/active_call_status.json", "w") as f:
+            with open(CALL_STATUS_FILE, "w") as f:
                 json.dump({"active": False, "state": "IDLE"}, f)
         except OSError:
             pass
 
-        charge_m = re.search(r"Rated Charge:\s*([0-9.]+)\s*LAB\s*\(([^)]+)\)", stdout)
-        rated_charge = float(charge_m.group(1)) if charge_m else 0.0
-        tariff_id = charge_m.group(2) if charge_m else "N/A"
-
-        avail_m = re.search(r"Balance Available:\s*([0-9.]+)\s*LAB", stdout)
-        new_available = float(avail_m.group(1)) if avail_m else None
-
-        dur_m = re.search(r"Duration:\s*([0-9.]+)s", stdout)
-        actual_dur = float(dur_m.group(1)) if dur_m else 0.0
-
-        tx_m = re.search(r"Tx:\s*([a-zA-Z0-9_-]+)", stdout)
-        tx_id = tx_m.group(1) if tx_m else "N/A"
-
         acc_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=2.0)
 
         self.reply_json({
-            "success": True,
-            "message": "Call terminated by user (SIP BYE successfully exchanged)",
-            "elapsed_seconds": actual_dur,
-            "rated_charge": rated_charge,
-            "tariff_id": tariff_id,
-            "transaction_id": tx_id,
-            "new_available_balance": new_available,
+            "success": success,
+            "message": message,
+            **parse_call_output(stdout),
             "raw_output": stdout,
             "accounts": acc_data.get("accounts", [])
         })
@@ -1109,6 +1120,8 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     def handle_action_trigger_call(self):
         """Trigger a real IMS SIP/RTP voice call and Erlang charging event with full pair & duration support."""
         body = self.read_json_body()
+        if body is None:
+            return
         scenario = body.get("scenario", "")
         raw_caller, raw_callee = body.get("caller", ""), body.get("callee", "")
         caller = normalize_ue(raw_caller) if str(raw_caller).strip() else ""
@@ -1154,26 +1167,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         req_dur = float(dur_arg) if dur_arg else 1.0
         timeout_limit = max(req_dur + 20.0, 30.0)
 
-        start_time = time.time()
         try:
             res = run_privileged(argv, timeout=timeout_limit)
-            elapsed = round(time.time() - start_time, 2)
             stdout = res.stdout
             success = (res.returncode == 0) and ("PASSED" in stdout or "ALL IMS REGISTRATIONS" in stdout)
-
-            # Parse rated charge and tx ID from output if present
-            charge_m = re.search(r"Rated Charge:\s*([0-9.]+)\s*LAB\s*\(([^)]+)\)", stdout)
-            rated_charge = float(charge_m.group(1)) if charge_m else 0.0
-            tariff_id = charge_m.group(2) if charge_m else "N/A"
-
-            avail_m = re.search(r"Balance Available:\s*([0-9.]+)\s*LAB", stdout)
-            new_available = float(avail_m.group(1)) if avail_m else None
-
-            dur_m = re.search(r"Duration:\s*([0-9.]+)s", stdout)
-            actual_dur = float(dur_m.group(1)) if dur_m else elapsed
-
-            tx_m = re.search(r"Tx:\s*([a-zA-Z0-9_-]+)", stdout)
-            tx_id = tx_m.group(1) if tx_m else "N/A"
 
             # Get updated accounts
             acc_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=2.0)
@@ -1181,11 +1178,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
             self.reply_json({
                 "success": success,
                 "scenario": scenario_name,
-                "elapsed_seconds": actual_dur,
-                "rated_charge": rated_charge,
-                "tariff_id": tariff_id,
-                "transaction_id": tx_id,
-                "new_available_balance": new_available,
+                **parse_call_output(stdout),
                 "raw_output": stdout if stdout else res.stderr,
                 "accounts": acc_data.get("accounts", [])
             })
@@ -1197,6 +1190,8 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     def handle_action_topup(self):
         """Top up / Recharge account balance on Erlang charging engine with idempotency support."""
         body = self.read_json_body()
+        if body is None:
+            return
         account_id = body.get("account_id")
         amount = body.get("amount")
         desc = body.get("description", "Operator Balance Credit")
@@ -1236,6 +1231,8 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
     def handle_action_quote(self):
         """Calculate rate quote on Erlang charging engine."""
         body = self.read_json_body()
+        if body is None:
+            return
         account_id = body.get("account_id", "acc-ue1")
         destination = body.get("destination", "domestic")
         service_type = body.get("service_type", "voice")
@@ -1276,17 +1273,15 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         """Run measure-kpis.sh and return exact RFC 3550 & ITU-T G.107 telemetry."""
         script_path = os.path.join(REPO_ROOT, "scripts", "measure-kpis.sh")
         try:
-            res = run_privileged(["bash", script_path, "--json"], timeout=20.0)
-            if res.returncode == 0 and res.stdout.strip():
-                # Extract JSON array from output
-                out = res.stdout.strip()
-                start_idx = out.find("[")
-                end_idx = out.rfind("]")
-                if start_idx != -1 and end_idx != -1:
-                    json_str = out[start_idx:end_idx + 1]
-                    data = json.loads(json_str)
-                    self.reply_json({"success": True, "kpi_reports": data})
-                    return
+            res = run_privileged(["bash", script_path, "--json"], timeout=120.0)
+            # The script prints the JSON report and exits 1 when a KPI missed its target.
+            try:
+                data = json.loads(res.stdout)
+            except ValueError:
+                data = None
+            if data:
+                self.reply_json({"success": True, "all_passed": res.returncode == 0, "kpi_reports": data})
+                return
             self.reply_error(f"KPI measurement failed: {res.stderr or res.stdout}", status=500)
         except Exception as e:
             self.reply_error(f"Measurement execution error: {str(e)}", status=500)

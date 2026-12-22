@@ -23,11 +23,12 @@ import threading
 import time
 
 PORT = int(os.environ.get("EXPORTER_PORT", 9100))
-RTPENGINE_HOST = os.environ.get("RTPENGINE_HOST", "172.19.0.2")
+RTPENGINE_HOST = os.environ.get("RTPENGINE_HOST", "127.0.0.1")  # loopback of the node only
 RTPENGINE_PORT = int(os.environ.get("RTPENGINE_PORT", 22222))
 PCSCF_HOST = os.environ.get("PCSCF_HOST", "172.19.0.2")
 PCSCF_PORT = int(os.environ.get("PCSCF_PORT", 5060))
 KPI_FILE = os.environ.get("KPI_FILE", "/tmp/kpi-latest.json")
+KPI_MAX_AGE_SECONDS = 3600  # an older measurement says nothing about the network now
 
 def query_rtpengine():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -89,6 +90,37 @@ def query_pcscf_status():
         s.close()
     return status
 
+# Voice prices (setup, per second) from configs/charging/tariffs.yaml. The exporter pod cannot
+# reach the charging service on the host, so it prices the CDRs itself with the rules in
+# docs/charging/charging-rules.md: each leg by where its own payer is.
+DOMESTIC_VOICE = (0.05, 0.02)
+UE3_ROAMING_VOICE = (0.10, 0.04)
+SUBSCRIBERS = ("sip:ue1@ims.lab", "sip:ue2@ims.lab", "sip:ue3@ims.lab")
+ROAMING_SUBSCRIBER = "sip:ue3@ims.lab"
+IMSI_URIS = {"sip:602030000000001@ims.lab": SUBSCRIBERS[0], "sip:602040000000002@ims.lab": SUBSCRIBERS[1],
+             "sip:602030000000003@ims.lab": SUBSCRIBERS[2]}
+
+def call_type(caller, callee):
+    return "roaming" if ROAMING_SUBSCRIBER in (IMSI_URIS.get(caller, caller), IMSI_URIS.get(callee, callee)) else "domestic"
+
+def cdr_totals(groups):
+    """Calls, seconds and revenue from (caller, callee, calls, seconds, answered calls) rows."""
+    t = {"total_cdrs": 0, "total_duration": 0, "domestic_cdrs": 0, "domestic_duration": 0,
+         "roaming_cdrs": 0, "roaming_duration": 0, "revenue_domestic": 0.0, "revenue_roaming": 0.0}
+    for caller, callee, calls, seconds, answered in groups:
+        caller, callee = IMSI_URIS.get(caller, caller), IMSI_URIS.get(callee, callee)
+        kind = call_type(caller, callee)
+        for prefix in ("total", kind):
+            t[f"{prefix}_cdrs"] += calls
+            t[f"{prefix}_duration"] += seconds
+        if caller not in SUBSCRIBERS:
+            continue  # unknown callers are not billed
+        roaming_legs = (caller, callee).count(ROAMING_SUBSCRIBER)
+        t["revenue_roaming"] += roaming_legs * (answered * UE3_ROAMING_VOICE[0] + seconds * UE3_ROAMING_VOICE[1])
+        if caller != ROAMING_SUBSCRIBER:
+            t["revenue_domestic"] += answered * DOMESTIC_VOICE[0] + seconds * DOMESTIC_VOICE[1]
+    return t
+
 def query_kamailio_scscf():
     out_ul = subprocess.run("kubectl -n ims exec deploy/kamailio-scscf -c scscf -- kamcmd ul.dump 2>/dev/null", shell=True, capture_output=True, text=True).stdout
     aors = re.findall(r'AoR:\s+([^\n\s]+)', out_ul)
@@ -101,56 +133,32 @@ def query_kamailio_scscf():
     out_dlg = subprocess.run("kubectl -n ims exec deploy/kamailio-scscf -c scscf -- kamcmd dlg.list 2>/dev/null", shell=True, capture_output=True, text=True).stdout
     active_dialogs = len(re.findall(r'hash:\s+\d+', out_dlg))
 
-    # Query SQLite CDRs & ACC
-    cmd_cdr = "kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c \"import sqlite3; con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite'); print(con.execute('SELECT COUNT(*), COALESCE(SUM(duration),0) FROM cdrs').fetchone()); print(con.execute('SELECT callee, COUNT(*), COALESCE(SUM(duration),0) FROM cdrs GROUP BY callee').fetchall()); print(con.execute('SELECT method, COUNT(*) FROM acc GROUP BY method').fetchall() if con.execute(\\\"SELECT name FROM sqlite_master WHERE type='table' AND name='acc'\\\").fetchone() else []); print(con.execute('SELECT caller, callee, duration, call_type FROM cdrs ORDER BY id DESC LIMIT 2').fetchall())\" 2>/dev/null"
+    # Query SQLite CDRs & ACC, one JSON list per line
+    cmd_cdr = "kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c \"import sqlite3, json; con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite'); q = lambda s: print(json.dumps(con.execute(s).fetchall())); q('SELECT caller, callee, COUNT(*), COALESCE(SUM(duration),0), COALESCE(SUM(duration > 0),0) FROM cdrs GROUP BY caller, callee'); q('SELECT caller, callee, duration FROM cdrs ORDER BY id DESC LIMIT 2'); q('SELECT method, COUNT(*) FROM acc GROUP BY method')\" 2>/dev/null"
     out_cdr = subprocess.run(cmd_cdr, shell=True, capture_output=True, text=True).stdout
-    lines = [l.strip() for l in out_cdr.split("\n") if l.strip()]
+    results = []
+    for line in out_cdr.splitlines():
+        try:
+            results.append(json.loads(line))
+        except ValueError:
+            pass
+    groups, recent, methods = (results + [[], [], []])[:3]
 
-    total_cdrs = 0
-    total_dur = 0
-    dom_cdrs = 0
-    dom_dur = 0
-    roam_cdrs = 0
-    roam_dur = 0
+    totals = cdr_totals(groups)
     sip_methods = {"REGISTER": 0, "INVITE": 0, "BYE": 0, "ACK": 0}
+    sip_methods.update({m: n for m, n in methods if m in sip_methods})
     last_calls = []
-
-    if len(lines) >= 1:
-        m = re.search(r'\((\d+),\s*(\d+)\)', lines[0])
-        if m:
-            total_cdrs = int(m.group(1))
-            total_dur = int(m.group(2))
-    if len(lines) >= 2:
-        if 'ue2' in lines[1]:
-            m2 = re.search(r"\('sip:ue2@[^']+',\s*(\d+),\s*(\d+)\)", lines[1])
-            if m2:
-                dom_cdrs = int(m2.group(1))
-                dom_dur = int(m2.group(2))
-        if 'ue3' in lines[1]:
-            m3 = re.search(r"\('sip:ue3@[^']+',\s*(\d+),\s*(\d+)\)", lines[1])
-            if m3:
-                roam_cdrs = int(m3.group(1))
-                roam_dur = int(m3.group(2))
-    if len(lines) >= 3:
-        for meth, cnt in re.findall(r"\('([^']+)',\s*(\d+)\)", lines[2]):
-            sip_methods[meth] = int(cnt)
-    if len(lines) >= 4:
-        # Last calls: [(caller, callee, duration, call_type), ...]
-        for clr, cle, dur, ctype in re.findall(r"\('([^']+)',\s*'([^']+)',\s*(\d+),\s*'([^']+)'\)", lines[3]):
-            # SIP URIs are untrusted: keep them valid inside a label value
-            clr, cle = (re.sub(r'[\\"\n]', "_", v) for v in (clr, cle))
-            last_calls.append({"caller": clr, "callee": cle, "duration": int(dur), "call_type": "roaming" if "ue3" in cle else "domestic"})
+    for caller, callee, duration in recent:
+        # SIP URIs are untrusted: keep them valid inside a label value
+        clr, cle = (re.sub(r'[\\"\n]', "_", str(v)) for v in (caller, callee))
+        last_calls.append({"caller": clr, "callee": cle, "duration": int(duration),
+                           "call_type": call_type(caller, callee)})
 
     return {
         "registered_subscribers": len(aors),
         "ue_reg": ue_reg,
         "active_dialogs": active_dialogs,
-        "total_cdrs": total_cdrs,
-        "total_duration": total_dur,
-        "domestic_cdrs": dom_cdrs,
-        "domestic_duration": dom_dur,
-        "roaming_cdrs": roam_cdrs,
-        "roaming_duration": roam_dur,
+        **totals,
         "sip_methods": sip_methods,
         "last_calls": last_calls
     }
@@ -298,46 +306,46 @@ def query_ue_network_usage():
             })
     return usage
 
-def query_kpis():
-    kpis = {
-        "domestic": {
-            "pdd_s": 0.004, "cst_s": 0.055, "cssr_pct": 100.0,
-            "loss_fwd": 0.0, "loss_rev": 0.0,
-            "jitter_fwd_ms": 0.5, "jitter_rev_ms": 0.5,
-            "r_factor": 92.8, "mos": 4.40
-        },
-        "roaming": {
-            "pdd_s": 0.004, "cst_s": 0.054, "cssr_pct": 100.0,
-            "loss_fwd": 0.0, "loss_rev": 0.0,
-            "jitter_fwd_ms": 0.5, "jitter_rev_ms": 0.5,
-            "r_factor": 92.8, "mos": 4.40
-        }
-    }
-    if os.path.exists(KPI_FILE):
-        try:
+def qoe_metrics():
+    """Lines for the QoE gauges measured by measure-kpis.sh.
+
+    A value that was not measured, or was measured too long ago, gets no sample: "no data" in
+    Prometheus and Grafana, never an assumed value.
+    """
+    reports = {}
+    try:
+        if time.time() - os.path.getmtime(KPI_FILE) <= KPI_MAX_AGE_SECONDS:
             with open(KPI_FILE, "r") as f:
-                data = json.load(f)
-                for item in data:
-                    ctype = "domestic" if "Domestic" in item.get("call_type", "") else "roaming"
-                    sip = item.get("sip_kpis", {})
-                    rtp = item.get("rtp_kpis", {})
-                    vq = item.get("voice_quality", {})
-                    fwd = rtp.get("forward_leg", {})
-                    rev = rtp.get("reverse_leg", {})
-                    kpis[ctype] = {
-                        "pdd_s": sip.get("pdd_ms", 4.0) / 1000.0,
-                        "cst_s": sip.get("cst_ms", 55.0) / 1000.0,
-                        "cssr_pct": sip.get("cssr_pct", 100.0),
-                        "loss_fwd": fwd.get("loss_pct", 0.0) / 100.0,
-                        "loss_rev": rev.get("loss_pct", 0.0) / 100.0,
-                        "jitter_fwd_ms": fwd.get("jitter_ms", 0.5),
-                        "jitter_rev_ms": rev.get("jitter_ms", 0.5),
-                        "r_factor": vq.get("r_factor", 92.8),
-                        "mos": vq.get("estimated_mos", 4.40)
-                    }
-        except Exception:
-            pass
-    return kpis
+                for item in json.load(f):
+                    reports["domestic" if "Domestic" in item["call_type"] else "roaming"] = item
+    except (OSError, ValueError, KeyError, TypeError):
+        reports = {}
+
+    both = (("forward", "forward_leg"), ("reverse", "reverse_leg"))
+    specs = [  # metric, help, scale, [(extra label, path in the report)]
+        ("qoe_telecom_pdd_seconds", "Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing", 0.001, [("", ("sip_kpis", "pdd_ms"))]),
+        ("qoe_telecom_cst_seconds", "Call Setup Time (CST) from SIP INVITE to 200 OK", 0.001, [("", ("sip_kpis", "cst_ms"))]),
+        ("qoe_telecom_cssr_percent", "Call Setup Success Rate percentage", 1, [("", ("sip_kpis", "cssr_pct"))]),
+        ("qoe_telecom_packet_loss_ratio", "RTP packet loss ratio (0.0=0% loss)", 0.01,
+         [(f',direction="{d}"', ("rtp_kpis", leg, "loss_pct")) for d, leg in both]),
+        ("qoe_telecom_jitter_ms", "RFC 3550 RTP inter-arrival jitter in milliseconds", 1,
+         [(f',direction="{d}"', ("rtp_kpis", leg, "jitter_ms")) for d, leg in both]),
+        ("qoe_telecom_r_factor", "ITU-T G.107 E-model transmission rating factor (0-100)", 1, [("", ("voice_quality", "r_factor"))]),
+        ("qoe_telecom_mos_estimated", "Mean Opinion Score estimated from measured loss and jitter", 1,
+         [("", ("voice_quality", "estimated_mos"))]),
+    ]
+    lines = []
+    for name, text, scale, series in specs:
+        lines.append(f"# HELP {name} {text} [no data unless measure-kpis.sh ran in the last hour]")
+        lines.append(f"# TYPE {name} gauge")
+        for call_type, report in sorted(reports.items()):
+            for label, path in series:
+                value = report
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                if isinstance(value, (int, float)):
+                    lines.append(f'{name}{{call_type="{call_type}"{label}}} {round(value * scale, 6)}')
+    return lines
 
 def generate_prometheus_metrics():
     rtp = query_rtpengine()
@@ -346,7 +354,6 @@ def generate_prometheus_metrics():
     pods = query_k8s_infra()
     core = query_5g_core_status()
     usage = query_ue_network_usage()
-    kpis = query_kpis()
 
     lines = []
 
@@ -503,8 +510,8 @@ def generate_prometheus_metrics():
         lines.append(f'charging_usage_downlink_packets_total{{ue_id="{u["ue_id"]}",dnn="{u["dnn"]}",plmn="{u["plmn"]}"}} {u["dl_pkts"]}')
 
     # Phase 5.5: Telecom Rating, Revenue & Prepaid Balance Subsystem
-    rev_domestic = round(kam["domestic_cdrs"] * 0.05 + kam["domestic_duration"] * 0.02, 4)
-    rev_roaming = round(kam["roaming_cdrs"] * 0.15 + kam["roaming_duration"] * 0.08, 4)
+    rev_domestic = round(kam["revenue_domestic"], 4)
+    rev_roaming = round(kam["revenue_roaming"], 4)
     rev_total = round(rev_domestic + rev_roaming, 4)
     total_prepaid_seed = 105.02
     bal_avail = max(0.0, round(total_prepaid_seed - rev_total, 4))
@@ -560,44 +567,7 @@ def generate_prometheus_metrics():
     # --------------------------------------------------------------------------
     # Category F: Service Assurance & Voice Quality
     # --------------------------------------------------------------------------
-    lines.append("# HELP qoe_telecom_pdd_seconds Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_pdd_seconds gauge")
-    lines.append(f'qoe_telecom_pdd_seconds{{call_type="domestic"}} {kpis["domestic"]["pdd_s"]}')
-    lines.append(f'qoe_telecom_pdd_seconds{{call_type="roaming"}} {kpis["roaming"]["pdd_s"]}')
-
-    lines.append("# HELP qoe_telecom_cst_seconds Call Setup Time (CST) from SIP INVITE to 200 OK [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_cst_seconds gauge")
-    lines.append(f'qoe_telecom_cst_seconds{{call_type="domestic"}} {kpis["domestic"]["cst_s"]}')
-    lines.append(f'qoe_telecom_cst_seconds{{call_type="roaming"}} {kpis["roaming"]["cst_s"]}')
-
-    lines.append("# HELP qoe_telecom_cssr_percent Call Setup Success Rate percentage [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_cssr_percent gauge")
-    lines.append(f'qoe_telecom_cssr_percent{{call_type="domestic"}} {kpis["domestic"]["cssr_pct"]}')
-    lines.append(f'qoe_telecom_cssr_percent{{call_type="roaming"}} {kpis["roaming"]["cssr_pct"]}')
-
-    lines.append("# HELP qoe_telecom_packet_loss_ratio RTP packet loss ratio (0.0=0% loss) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_packet_loss_ratio gauge")
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="forward"}} {kpis["domestic"]["loss_fwd"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["loss_rev"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="forward"}} {kpis["roaming"]["loss_fwd"]}')
-    lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["loss_rev"]}')
-
-    lines.append("# HELP qoe_telecom_jitter_ms RFC 3550 RTP inter-arrival jitter in milliseconds [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_jitter_ms gauge")
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="forward"}} {kpis["domestic"]["jitter_fwd_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["jitter_rev_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="forward"}} {kpis["roaming"]["jitter_fwd_ms"]}')
-    lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["jitter_rev_ms"]}')
-
-    lines.append("# HELP qoe_telecom_r_factor ITU-T G.107 E-model transmission rating factor (0-100) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_r_factor gauge")
-    lines.append(f'qoe_telecom_r_factor{{call_type="domestic"}} {kpis["domestic"]["r_factor"]}')
-    lines.append(f'qoe_telecom_r_factor{{call_type="roaming"}} {kpis["roaming"]["r_factor"]}')
-
-    lines.append("# HELP qoe_telecom_mos_estimated Estimated Mean Opinion Score (1.00 - 4.40+) [from KPI_FILE when present, otherwise built-in baseline value]")
-    lines.append("# TYPE qoe_telecom_mos_estimated gauge")
-    lines.append(f'qoe_telecom_mos_estimated{{call_type="domestic"}} {kpis["domestic"]["mos"]}')
-    lines.append(f'qoe_telecom_mos_estimated{{call_type="roaming"}} {kpis["roaming"]["mos"]}')
+    lines += qoe_metrics()
 
     # --------------------------------------------------------------------------
     # Category G: Multi-PLMN & Roaming Specific Telemetry
@@ -610,7 +580,7 @@ def generate_prometheus_metrics():
     lines.append("# TYPE roaming_lbo_user_plane_status gauge")
     lines.append('roaming_lbo_user_plane_status{vplmn="218_90",vupf_ip="172.19.0.2"} 1')
 
-    lines.append("# HELP roaming_inter_plmn_calls_total Total attempted inter-PLMN roaming calls")
+    lines.append("# HELP roaming_inter_plmn_calls_total Recorded calls to or from the roaming subscriber, in either direction")
     lines.append("# TYPE roaming_inter_plmn_calls_total counter")
     lines.append(f'roaming_inter_plmn_calls_total{{origin_plmn="602_03",target_plmn="218_90"}} {kam["roaming_cdrs"]}')
 

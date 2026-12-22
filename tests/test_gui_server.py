@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -543,6 +544,17 @@ class GuiServerTests(unittest.TestCase):
         self.assertEqual("internet", body["dnn"])
         self.assertEqual(1048576.0, body["duration"])
 
+    def test_body_that_is_not_a_json_object_is_rejected(self):
+        gui = self.offline
+        headers = {"Host": f"127.0.0.1:{gui.port}", "Origin": f"http://127.0.0.1:{gui.port}",
+                   "X-CSRF-Token": gui.csrf_token(), "Content-Type": "application/json"}
+        for path in ("start-call", "trigger-call", "recharge", "quote"):
+            for body in (b'[]', b'["1", "2"]', b'"x"', b'7', b'null', b'{broken'):
+                status, _, reply = gui.raw("POST", f"/api/actions/{path}", headers, body)
+                self.assertEqual(400, status, (path, body, reply))
+                self.assertIn(b"must be a JSON object", reply)
+        self.assert_nothing_happened(gui)
+
     def test_topup_quotes_account_id_and_checks_currency(self):
         status, _, _ = self.offline.request("POST", "/api/actions/topup",
                                             {"account_id": "acc-ue1", "amount": 5, "currency": ["LAB"]})
@@ -557,6 +569,113 @@ class GuiServerTests(unittest.TestCase):
         path, body = StubCharging.last_post
         self.assertEqual("/v1/accounts/..%2F..%2Fv1%2Ffault%2Fsimulate%3Fx%3D/topup", path)
         self.assertEqual("ref-1", body["reference_id"])
+
+
+class CallControlTests(unittest.TestCase):
+    """Hang-up and call status, with a shell command in place of the running call."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("allo_gui_server_calls", GUI_SERVER)
+        self.gui = importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.dict(os.environ):
+            spec.loader.exec_module(self.gui)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.gui.CALL_STATUS_FILE = os.path.join(tmp.name, "status.json")
+        self.gui.HANGUP_TIMEOUT = 0.5
+        self.gui.http_get_json = lambda *a, **k: {}
+        self.privileged = []
+        self.gui.run_privileged = lambda argv, timeout: self.privileged.append(argv)
+        self.handler = self.gui.TelecomApiHandler.__new__(self.gui.TelecomApiHandler)
+        self.replies = []
+        self.handler.reply_json = lambda data, status=200: self.replies.append(data)
+
+    def call(self, command):
+        self.gui.ACTIVE_CALL_PROCESS = process = subprocess.Popen(
+            ["bash", "-c", command], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def hang_up(self):
+        self.handler.handle_action_hangup_call()
+        return self.replies[-1]
+
+    def test_hangup_reports_the_result_of_the_call(self):
+        self.call("echo PASSED")
+        self.assertTrue(self.hang_up()["success"])
+        self.call("echo 'one-way audio'; exit 1")
+        reply = self.hang_up()
+        self.assertFalse(reply["success"])
+        self.assertIn("one-way audio", reply["raw_output"])
+
+    def test_hangup_without_a_call_or_with_a_stuck_one_is_not_a_success(self):
+        self.gui.ACTIVE_CALL_PROCESS = None
+        self.assertEqual((False, "No call was running"), (self.hang_up()["success"], self.replies[-1]["message"]))
+        self.call("exec sleep 30")
+        self.assertFalse(self.hang_up()["success"])
+        self.assertIn(["pkill", "-9", "-f", "run_caller.py"], self.privileged)
+
+    def test_status_poll_keeps_the_result_of_a_call_that_failed_early(self):
+        self.call("echo '404 Not Found'; exit 1").wait()
+        self.handler.handle_action_call_status()
+        self.assertFalse(self.replies[-1]["active"])
+        self.assertIn("404 Not Found", self.hang_up()["raw_output"])
+
+    def test_call_list_shows_the_charge_of_both_legs(self):
+        charge = lambda tx, account, ref, amount, kind="CHARGE": {
+            "transaction_id": tx, "account_id": account, "reference_id": ref, "amount": amount, "transaction_type": kind}
+        ledger = {"acc-ue1": [charge("t1", "acc-ue1", "c1", -0.07), charge("t0", "acc-ue1", "c1", -5, "RESERVE")],
+                  "acc-ue3": [charge("t2", "acc-ue3", "c1#terminating", -0.1)]}
+        self.gui.get_kamailio_cdrs = lambda limit: [{"id": 1, "callid": "c1", "caller": "ue1", "callee": "ue3"},
+                                                    {"id": 2, "callid": "c2", "caller": "ue1", "callee": "ue2"}]
+        self.gui.http_get_json = lambda url, timeout: (
+            {"transactions": ledger[url.split("/")[-2]]} if url.endswith("/transactions")
+            else {"accounts": [{"account_id": a} for a in ledger]})
+        self.handler.handle_api_calls()
+        first, second = [c["charging"] for c in self.replies[-1]["calls"]]
+        self.assertEqual((0.17, "t1, t2", "acc-ue1, acc-ue3"),
+                         (first["charged_amount"], first["transaction_id"], first["account_id"]))
+        self.assertEqual((0, "RECORDED"), (second["charged_amount"], second["status"]))
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PageScriptTests(unittest.TestCase):
+    """app.js run by node on data with the field names of the API."""
+
+    DATA = {
+        "overview": {"core_5g": {"nfs_online": ["amf", "v_smf"]}},
+        "calls": [{"id": 7, "call_id": "call-77@x", "caller": "ue1", "callee": "ue3", "call_type": "Vo5G-SIP",
+                   "sip_code": 200, "sip_reason": "OK", "duration_seconds": 5}],
+        "tariffs": [{"tariff_id": "tariff-standard-voice", "rate_plan_id": "plan-standard", "service_type": "voice",
+                     "destination_type": "domestic", "dnn": None, "unit_rate": 0.05, "unit_size": 60}],
+        "transactions": [{"transaction_id": "tx-abc", "account_id": "acc-ue1", "transaction_type": "TOPUP",
+                          "amount": 25, "reference_id": "ref-9", "description": None}],
+    }
+
+    def run_js(self, expression):
+        script = ("const vm = require('vm'), fs = require('fs');"
+                  "const context = vm.createContext({document: {addEventListener() {}}, window: {}, console, visualizer: {}});"
+                  "vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + ';globalThis.app = app;', context);"
+                  "context.data = JSON.parse(process.argv[2]);"
+                  "vm.runInContext('Object.assign(app.data, data)', context);"
+                  "console.log(JSON.stringify(vm.runInContext(process.argv[3], context)));")
+        app_js = os.path.join(REPO_ROOT, "services", "telecom-gui", "static", "js", "app.js")
+        out = subprocess.run(["node", "-e", script, app_js, json.dumps(self.DATA), expression],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual("", out.stderr)
+        return json.loads(out.stdout)
+
+    def test_search_finds_every_kind_of_record(self):
+        for query, title in (("smf", "V_SMF"), ("call-77", "CDR #7: ue1 → ue3"), ("plan-standard", "tariff-standard-voice"),
+                             ("ref-9", "TOPUP: tx-abc"), ("topup", "TOPUP: tx-abc")):
+            results = self.run_js(f"app._globalSearch({query!r})")
+            self.assertEqual([title], [r["title"] for r in results], query)
+            self.assertNotIn("undefined", json.dumps(results))
+
+    def test_revenue_table_shows_the_transaction_type(self):
+        self.assertIn("<td>TOPUP</td>", self.run_js("app.revenueRows().html"))
 
 
 class GuiHelperTests(unittest.TestCase):

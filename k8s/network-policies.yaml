@@ -1,0 +1,96 @@
+# Which pods may talk to which. Everything not listed is dropped (needs a CNI that enforces
+# NetworkPolicies: kind 0.24 or newer; check with scripts/verify-isolation.sh).
+#
+# These policies are the second line. Subscriber traffic is stopped earlier, in the UPF
+# (ue-firewall.sh in configmap.yaml): the UPF masquerades it, and after that it looks like
+# traffic of the node, which has to be allowed here. They also cannot cover pods with
+# hostNetwork (UPF, P-CSCF, RTPEngine, exporter), which have no address of their own.
+#
+# "The node" below is 172.19.0.0/16 (the kind network: host, node, gNBs) and 10.244.0.1
+# (the node's side of every pod interface).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: open5gs}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# SBI: core functions among themselves
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-sbi, namespace: open5gs}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {}}]
+      ports: [{protocol: TCP, port: 7777}]
+---
+# Subscriber keys: only the functions that store data
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-mongodb, namespace: open5gs}
+spec:
+  podSelector: {matchLabels: {app: mongodb}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [open5gs-udr, open5gs-pcf, open5gs-bsf]}
+      ports: [{protocol: TCP, port: 27017}]
+---
+# N2: gNBs, through the NodePort
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-n2, namespace: open5gs}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [open5gs-amf, open5gs-v-amf]}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 172.19.0.0/16}}, {ipBlock: {cidr: 10.244.0.1/32}}]
+      ports: [{protocol: SCTP, port: 38412}, {protocol: SCTP, port: 38413}]
+---
+# N4 and N3 between the SMFs and the UPF, which runs in the node's network
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-n4, namespace: open5gs}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [open5gs-smf, open5gs-v-smf]}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 172.19.0.0/16}}, {ipBlock: {cidr: 10.244.0.1/32}}]
+      ports: [{protocol: UDP, port: 8805}, {protocol: UDP, port: 2152}]
+---
+# SIP between the CSCFs. The P-CSCF runs in the node's network and sends from 10.46.0.1.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-sip-only, namespace: ims}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - ipBlock: {cidr: 10.46.0.1/32}
+        - ipBlock: {cidr: 172.19.0.0/16}
+        - ipBlock: {cidr: 10.244.0.1/32}
+      ports: [{protocol: UDP, port: 5060}, {protocol: TCP, port: 5060}]
+---
+# Dashboards: from the host through the NodePorts, and among themselves
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dashboards-only, namespace: monitoring}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - ipBlock: {cidr: 172.19.0.0/16}
+        - ipBlock: {cidr: 10.244.0.1/32}
+      ports: [{protocol: TCP, port: 9090}, {protocol: TCP, port: 9093}, {protocol: TCP, port: 3000}]

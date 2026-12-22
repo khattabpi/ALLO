@@ -1,6 +1,7 @@
 %% Ledger persistence: restart, crash, corruption and write failure.
 -module(charging_ledger_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include("charging_types.hrl").
 
 ledger_test_() ->
     {foreach,
@@ -21,7 +22,7 @@ ledger_test_() ->
          file:del_dir(filename:dirname(File))
      end,
      [fun survives_restart_and_crash/1, fun corrupt_ledger_is_not_reseeded/1,
-      fun failed_write_is_not_acknowledged/1]}.
+      fun failed_write_is_not_acknowledged/1, fun numeric_session_ids_of_old_ledgers/1]}.
 
 balance() ->
     {ok, B} = charging_server:get_balance(<<"acc-ue1">>),
@@ -64,4 +65,25 @@ failed_write_is_not_acknowledged(File) ->
         ok = file:change_mode(filename:dirname(File), 8#500),
         ?assertEqual({error, internal_error}, charging_server:topup(<<"acc-ue1">>, 5.0, <<"t">>)),
         ?assertEqual(Before, balance())
+    end.
+
+%% Older versions stored the session id 4711 as an integer; the event must still find it.
+numeric_session_ids_of_old_ledgers(File) ->
+    fun() ->
+        {ok, _} = charging_server:reserve(<<"acc-ue1">>, <<"4711">>, <<"voice">>, 1.0),
+        {ok, _} = charging_server:consume(<<"acc-ue1">>, <<"4711">>, 0.25),
+        ok = application:stop(charging_service),
+        {ok, Bin} = file:read_file(File),
+        {charging_ledger, 1, _, Data} = binary_to_term(Bin),
+        {Accounts, Holds, Txs} = binary_to_term(Data),
+        Old = fun(<<"4711">>) -> 4711; (Other) -> Other end,
+        OldData = term_to_binary({Accounts,
+                                  maps:from_list([{Old(K), H#reservation{session_id = Old(K)}} || {K, H} <- maps:to_list(Holds)]),
+                                  [T#transaction{reference_id = Old(T#transaction.reference_id)} || T <- Txs]}),
+        ok = file:write_file(File, term_to_binary({charging_ledger, 1, erlang:crc32(OldData), OldData})),
+        ok = application:start(charging_service),
+        {ok, Reply} = charging_server:charge_call(#{<<"session_id">> => 4711, <<"account_id">> => <<"acc-ue1">>,
+                                                    <<"duration">> => 10}),
+        ?assertEqual(<<"EXISTING">>, maps:get(<<"status">>, Reply)),
+        ?assertMatch({error, _}, charging_server:reserve(<<"acc-ue1">>, 4711, <<"voice">>, 1.0))
     end.

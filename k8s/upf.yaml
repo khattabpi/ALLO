@@ -30,6 +30,8 @@ spec:
       app: open5gs-upf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-upf
     spec:
@@ -57,8 +59,13 @@ spec:
               ip addr add 10.46.0.1/16 dev ogstun || true
               ip link set ogstun up || true
 
-              iptables -t nat -A POSTROUTING -s 10.45.0.0/16 ! -o ogstun -j MASQUERADE || true
-              iptables -t nat -A POSTROUTING -s 10.46.0.0/16 ! -o ogstun -j MASQUERADE || true
+              iptables -t nat -C POSTROUTING -s 10.45.0.0/16 ! -o ogstun -j MASQUERADE 2>/dev/null \
+                || iptables -t nat -A POSTROUTING -s 10.45.0.0/16 ! -o ogstun -j MASQUERADE || true
+              iptables -t nat -C POSTROUTING -s 10.46.0.0/16 ! -o ogstun -j MASQUERADE 2>/dev/null \
+                || iptables -t nat -A POSTROUTING -s 10.46.0.0/16 ! -o ogstun -j MASQUERADE || true
+
+              # No user plane without the subscriber firewall
+              bash /etc/open5gs/ue-firewall.sh || { echo "ue-firewall.sh failed"; exit 1; }
 
               # Phase 4: QoS Traffic Control & DiffServ Priority Queueing on ogstun
               tc qdisc replace dev ogstun root handle 1: prio bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 || true
@@ -73,6 +80,9 @@ spec:
             - name: config-volume
               mountPath: /etc/open5gs/upf.yaml
               subPath: upf.yaml
+            - name: config-volume
+              mountPath: /etc/open5gs/ue-firewall.sh
+              subPath: ue-firewall.sh
           ports:
             - containerPort: 8805
               protocol: UDP

@@ -14,6 +14,10 @@
 #   5. SIP ACK -> P-CSCF -> S-CSCF -> P-CSCF -> Callee
 #   6. Bidirectional RTP Audio Stream via RTPEngine Proxy (10.46.0.1)
 #   7. SIP BYE -> P-CSCF (rtpengine_delete) -> S-CSCF -> P-CSCF -> Callee -> 200 OK
+#
+# A call passes only when each side received at least 95% of the RTP packets the other side
+# sent (MIN_RECEIVED_PCT in ims_checks.py). The exit code is 0 only when every call passed.
+# IMS_RESULTS_FILE=<path> also writes the measured values as JSON.
 # ==============================================================================
 
 set -euo pipefail
@@ -28,17 +32,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # Ensure UERANSIM gNodeBs & UEs are running before executing test calls
-if ! ip netns list 2>/dev/null | grep -q "ueransim-602030000000001-ims-psi2" || \
-   ! ip netns list 2>/dev/null | grep -q "ueransim-602040000000002-ims-psi2" || \
-   ! ip netns list 2>/dev/null | grep -q "ueransim-602030000000003-ims-psi2"; then
+# (no "ip netns list | grep -q": with pipefail that can fail although the namespace exists)
+NAMESPACES="$(ip netns list 2>/dev/null || true)"
+if [[ "${NAMESPACES}" != *ueransim-602030000000001-ims-psi2* ||
+      "${NAMESPACES}" != *ueransim-602040000000002-ims-psi2* ||
+      "${NAMESPACES}" != *ueransim-602030000000003-ims-psi2* ]]; then
     echo "[!] UERANSIM UE network namespaces not found. Starting gNodeBs and UEs..."
     bash "${SCRIPT_DIR}/run-gnb.sh" all >/dev/null 2>&1 || true
     bash "${SCRIPT_DIR}/run-ue.sh" all
 fi
 
 # Run python engine
-python3 - "$@" << 'EOF'
+ALLO_SCRIPT_DIR="${SCRIPT_DIR}" python3 - "$@" << 'EOF'
 import socket, re, hashlib, time, threading, sys, os, subprocess, json, urllib.request, urllib.error
+sys.path.insert(0, os.environ["ALLO_SCRIPT_DIR"])
+from ims_checks import MIN_RECEIVED_PCT, charge_requests, media_result
 
 PCSCF_IP = "10.46.0.1"
 SIP_PORT = 5060
@@ -140,9 +148,9 @@ print(f'Authenticated & Registered sip:{ue_key}@ims.lab (Contact: {ip}:{SIP_PORT
     res = subprocess.run(f"ip netns exec {ns} python3 {tmp_path}", shell=True, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"  {RED}[✗] {info['name']} Registration Failed: {res.stderr.strip()}{NC}")
-        return False
+        return None
     print(f"  {GREEN}[✓] {info['name']}: {res.stdout.strip()}{NC}")
-    return True
+    return ip
 
 def run_call(caller_key, callee_key, duration_secs=None):
     caller_info = UE_MAP[caller_key]
@@ -218,6 +226,7 @@ try:
     rtp_sock.bind((callee_ip, rtp_port))
     rtp_sock.settimeout(0.5)
 
+    print('ready', flush=True)
     invite_data, addr = s.recvfrom(4096)
     invite_str = invite_data.decode('latin1')
 
@@ -280,12 +289,13 @@ try:
     rcv_count = [0]
     is_running = [True]
     def rtp_receiver():
-        while is_running[0]:
+        while True:
             try:
-                pkt, _ = rtp_sock.recvfrom(512)
+                rtp_sock.recvfrom(512)
                 rcv_count[0] += 1
-            except:
-                pass
+            except socket.timeout:
+                if not is_running[0]:  # sending is over and the peer has been silent for 0.5 s
+                    break
 
     rx_thread = threading.Thread(target=rtp_receiver)
     rx_thread.daemon = True
@@ -306,7 +316,7 @@ try:
             break
 
     is_running[0] = False
-    rx_thread.join(timeout=1.0)
+    rx_thread.join(timeout=3.0)
 
     s.settimeout(6.0)
     bye_data, bye_addr = s.recvfrom(4096)
@@ -325,11 +335,11 @@ try:
         'Content-Length: 0\\r\\n\\r\\n'
     )
     s.sendto(bye_ok.encode(), bye_addr)
-    with open('/tmp/callee_res.txt', 'w') as f:
-        f.write(f'OK: Received {rcv_count[0]} RTP packets (Sent: {i})')
+    with open('/tmp/callee_res.json', 'w') as f:
+        json.dump({'sent': i, 'received': rcv_count[0]}, f)
 except Exception as e:
-    with open('/tmp/callee_res.txt', 'w') as f:
-        f.write(f'ERROR: {e}')
+    with open('/tmp/callee_res.json', 'w') as f:
+        json.dump({'error': str(e) or type(e).__name__}, f)
     sys.exit(1)
 """
 
@@ -344,6 +354,7 @@ sip_port = int(sys.argv[6])
 rtp_port = int(sys.argv[7])
 num_packets = int(sys.argv[8])
 max_duration = float(sys.argv[9])
+billable = {}  # set once an answered call is over; it is billed even if its release fails
 
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -370,7 +381,7 @@ try:
         'a=sendrecv\\r\\n'
     )
 
-    call_seq = int(time.time() % 100000)
+    call_seq = int(time.time())  # unique: a repeated Call-ID would not be billed again
     invite = (
         f'INVITE sip:{callee_key}@ims.lab SIP/2.0\\r\\n'
         f'Via: SIP/2.0/UDP {caller_ip}:{sip_port};rport;branch=z9hG4bK-inv-{caller_key}-{call_seq}\\r\\n'
@@ -398,6 +409,8 @@ try:
         resp, addr = s.recvfrom(4096)
         resp_str = resp.decode('latin1')
         first_line = resp_str.split('\\r\\n')[0]
+        if int(first_line.split()[1]) >= 300:
+            raise RuntimeError(f'INVITE answered with {first_line}')
         if '200 OK' in first_line:
             got_200 = True
             to_m = re.search(r'To: <sip:[^>]+>;tag=([^\\r\\n;]+)', resp_str)
@@ -431,12 +444,13 @@ try:
     rcv_count = [0]
     is_running = [True]
     def rtp_receiver():
-        while is_running[0]:
+        while True:
             try:
-                pkt, _ = rtp_sock.recvfrom(512)
+                rtp_sock.recvfrom(512)
                 rcv_count[0] += 1
-            except:
-                pass
+            except socket.timeout:
+                if not is_running[0]:  # sending is over and the peer has been silent for 0.5 s
+                    break
 
     rx_thread = threading.Thread(target=rtp_receiver)
     rx_thread.daemon = True
@@ -473,8 +487,9 @@ try:
             break
 
     actual_duration = max(round(time.time() - start_rtp, 2), 0.5)
+    billable = {'duration': actual_duration, 'call_id': f'call-run-{call_seq}@{caller_ip}'}
     is_running[0] = False
-    rx_thread.join(timeout=1.0)
+    rx_thread.join(timeout=3.0)
 
     cseq_bye = call_seq + 1
     bye = (
@@ -492,11 +507,11 @@ try:
     s.sendto(bye.encode(), (pcscf_ip, sip_port))
     s.settimeout(6.0)
     bye_resp, addr = s.recvfrom(4096)
-    with open('/tmp/caller_res.txt', 'w') as f:
-        f.write(f'OK: Received {rcv_count[0]} RTP packets (Sent: {i}, Duration: {actual_duration}s)|call-run-{call_seq}@{caller_ip}|{actual_duration}')
+    with open('/tmp/caller_res.json', 'w') as f:
+        json.dump({'sent': i, 'received': rcv_count[0], **billable}, f)
 except Exception as e:
-    with open('/tmp/caller_res.txt', 'w') as f:
-        f.write(f'ERROR: {e}')
+    with open('/tmp/caller_res.json', 'w') as f:
+        json.dump({'error': str(e) or type(e).__name__, **billable}, f)
     sys.exit(1)
 """
 
@@ -508,29 +523,32 @@ except Exception as e:
     callee_cmd = f"ip netns exec {callee_ns} python3 /tmp/run_callee.py {callee_key} {callee_ip} {PCSCF_IP} {SIP_PORT} {RTP_PORT} {num_packets} {max_duration}"
     caller_cmd = f"ip netns exec {caller_ns} python3 /tmp/run_caller.py {caller_key} {callee_key} {caller_ip} {callee_ip} {PCSCF_IP} {SIP_PORT} {RTP_PORT} {num_packets} {max_duration}"
 
-    callee_proc = subprocess.Popen(callee_cmd, shell=True)
-    time.sleep(0.8)
-    caller_proc = subprocess.Popen(caller_cmd, shell=True)
+    for path in ('/tmp/caller_res.json', '/tmp/callee_res.json'):  # never read a previous call's result
+        if os.path.exists(path):
+            os.remove(path)
+
+    callee_proc = subprocess.Popen(callee_cmd.split(), stdout=subprocess.PIPE)
+    callee_proc.stdout.readline()  # "ready": it listens now
+    caller_proc = subprocess.Popen(caller_cmd.split())
 
     # Wait for completion or timeout
-    wait_limit = (max_duration + 10.0) if max_duration > 0 else 3600.0
-    caller_proc.wait(timeout=wait_limit)
-    callee_proc.wait(timeout=wait_limit)
+    wait_limit = (max_duration + 15.0) if max_duration > 0 else 3600.0
+    try:
+        if caller_proc.wait(timeout=wait_limit) != 0:
+            callee_proc.terminate()  # the call failed, no BYE will come
+        callee_proc.wait(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        caller_proc.kill()
+        callee_proc.kill()
 
-    with open('/tmp/caller_res.txt') as f: c_raw = f.read().strip()
-    with open('/tmp/callee_res.txt') as f: k_res = f.read().strip()
+    def side_result(name):
+        try:
+            with open(f'/tmp/{name}_res.json') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {"error": "no result"}
 
-    call_id = f"call-{caller_key}-{callee_key}-{int(time.time())}@{caller_ip}"
-    actual_dur = 10.0
-    if "|" in c_raw:
-        parts = c_raw.split("|")
-        c_res = parts[0]
-        if len(parts) > 1: call_id = parts[1]
-        if len(parts) > 2:
-            try: actual_dur = float(parts[2])
-            except: pass
-    else:
-        c_res = c_raw
+    caller_res, callee_res = side_result("caller"), side_result("callee")
 
     # Clear active status file
     try:
@@ -538,101 +556,61 @@ except Exception as e:
             json.dump({"active": False, "state": "IDLE"}, f)
     except: pass
 
-    print(f"  Caller ({caller_key} -> {callee_key}): {c_res}")
-    print(f"  Callee ({callee_key} -> {caller_key}): {k_res}")
-    if not (c_res.startswith("OK") and k_res.startswith("OK")):
-        print(f"  {RED}[✗] Voice call or media verification failed!{NC}")
-        return False
-    print(f"  {GREEN}[✓] Call dialog & Bidirectional RTP stream PASSED (Duration: {actual_dur}s, 0% loss){NC}")
+    result = {"caller": caller_key, "callee": callee_key, "error": None, "media": [], "charging_ok": None}
+    errors = [f"{side} {r['error']}" for side, r in (("caller:", caller_res), ("callee:", callee_res)) if "error" in r]
+    if errors:
+        result["error"] = "; ".join(errors)
+        print(f"  {RED}[✗] Call failed: {result['error']}{NC}")
+        if "duration" in caller_res:
+            result["charging_ok"] = process_charging_event(caller_key, callee_key, caller_res["call_id"], caller_res["duration"])
+        return result
 
-    # Record Kamailio SQLite CDR for persistence
-    record_sqlite_cdr(caller_key, callee_key, call_id, actual_dur)
+    result.update(call_id=caller_res["call_id"], duration=caller_res["duration"], media=[
+        media_result(f"{caller_key} -> {callee_key}", caller_res["sent"], callee_res["received"]),
+        media_result(f"{callee_key} -> {caller_key}", callee_res["sent"], caller_res["received"]),
+    ])
+    print(f"  {GREEN}[✓] Call answered and released (Duration: {result['duration']}s){NC}")
+    for m in result["media"]:
+        color, mark = (GREEN, "✓") if m["ok"] else (RED, "✗")
+        print(f"  {color}[{mark}] RTP {m['direction']}: received {m['received']}/{m['sent']} packets "
+              f"({m['received_pct']}%, minimum {MIN_RECEIVED_PCT}%){NC}")
 
-    # Invoke Erlang/OTP Telecom Charging Integration
-    process_charging_event(caller_key, callee_key, call_id, duration=actual_dur)
-    return True
+    # The S-CSCF writes the CDR; this reports the same call to the charging service. An answered
+    # call is billable even when its audio was poor.
+    result["charging_ok"] = process_charging_event(caller_key, callee_key, result["call_id"], result["duration"])
+    return result
 
-def record_sqlite_cdr(caller_key, callee_key, call_id, duration):
-    try:
-        import sqlite3
-        db_path = "/etc/kamailio/db/kamailio.sqlite"
-        if os.path.exists(db_path):
-            con = sqlite3.connect(db_path)
-            cur = con.cursor()
-            now = int(time.time())
-            start_t = now - int(duration)
-            end_t = now
-            call_type = "Vo5G-Roaming" if (caller_key == "ue3" or callee_key == "ue3") else "Vo5G-SIP"
-            cur.execute(
-                "INSERT INTO cdrs (callid, caller, callee, start_time, end_time, duration, sip_code, sip_reason, call_type) VALUES (?, ?, ?, ?, ?, ?, 200, 'OK', ?)",
-                (call_id, f"sip:{caller_key}@ims.lab", f"sip:{callee_key}@ims.lab", start_t, end_t, int(duration), call_type)
-            )
-            con.commit()
-            con.close()
-    except Exception as e:
-        pass
-
-def process_charging_event(caller_key, callee_key, call_id, duration=10.0):
-    # Determine target charging account and roaming context
-    if caller_key == "ue3" or callee_key == "ue3":
-        acc_id = "acc-ue3"
-        dest = "roaming_vplmn"
-        role_label = "UE3 Roaming (Bosnia 218/90, HPLMN 602/03)"
-    elif caller_key == "ue1":
-        acc_id = "acc-ue1"
-        dest = "domestic"
-        role_label = "UE1 Domestic (Egypt 602/03)"
-    elif caller_key == "ue2":
-        acc_id = "acc-ue2"
-        dest = "domestic"
-        role_label = "UE2 Domestic (Egypt 602/04)"
-    else:
-        acc_id = f"acc-{caller_key}"
-        dest = "domestic"
-        role_label = f"{caller_key.upper()} Domestic"
-
-    payload = {
-        "call_id": call_id,
-        "session_id": call_id,
-        "caller": f"sip:{caller_key}@ims.lab",
-        "callee": f"sip:{callee_key}@ims.lab",
-        "account_id": acc_id,
-        "service_type": "voice",
-        "duration": max(duration, 1.0),
-        "destination": dest
-    }
-
-    import urllib.request, urllib.error
-    url = "http://127.0.0.1:8085/v1/charging/events"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            status = data.get("status")
-            tx_id = data.get("transaction_id", "N/A")
-            charge = data.get("total_charge", 0.0)
-            avail = data.get("available_balance", 0.0)
-            cons = data.get("consumed_balance", 0.0)
-            tariff = data.get("tariff_id", "N/A")
-            expl = data.get("explanation", "")
-            print(f"  {GREEN}[✓] Erlang/OTP Charging Engine ({acc_id} - {role_label}):{NC}")
-            print(f"      Status: {status} | Rated Charge: {charge:.4f} LAB ({tariff})")
-            print(f"      Balance Available: {avail:.4f} LAB | Consumed: {cons:.4f} LAB | Tx: {tx_id}")
-            if expl:
-                print(f"      Rating Breakdown: {expl}")
-            return True
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        print(f"  {RED}[✗] Erlang Charging HTTP {e.code}: {err_body}{NC}")
-        return False
-    except Exception as e:
-        print(f"  {YELLOW}[!] Erlang Charging Service offline on :8085 ({e}){NC}")
-        return False
+def process_charging_event(caller_key, callee_key, call_id, duration):
+    """Sends one charging event per leg; the engine decides who pays and how much. False if one failed."""
+    all_ok = True
+    for payload in charge_requests(caller_key, callee_key, call_id, duration):
+        leg = payload["leg"]
+        req = urllib.request.Request(
+            "http://127.0.0.1:8085/v1/charging/events",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            print(f"  {RED}[✗] Charging ({leg} leg) HTTP {e.code}: {e.read().decode('utf-8')}{NC}")
+            all_ok = False
+            continue
+        except Exception as e:
+            print(f"  {RED}[✗] Charging service offline on :8085, the call is not billed ({e}){NC}")
+            return False
+        account = data.get("account_id", "N/A")
+        if data.get("status") == "NOT_CHARGED":
+            print(f"  {GREEN}[✓] Charging, {leg} leg ({account}): {data.get('explanation', 'Not charged')}{NC}")
+            continue
+        print(f"  {GREEN}[✓] Charging, {leg} leg ({account}):{NC}")
+        print(f"      Status: {data.get('status')} | Rated Charge: {data.get('total_charge', 0.0):.4f} LAB ({data.get('tariff_id', 'N/A')})")
+        print(f"      Balance Available: {data.get('available_balance', 0.0):.4f} LAB | Consumed: {data.get('consumed_balance', 0.0):.4f} LAB | Tx: {data.get('transaction_id', 'N/A')}")
+        if data.get("explanation"):
+            print(f"      Rating Breakdown: {data['explanation']}")
+    return all_ok
 
 # Parse CLI arguments
 args = [arg.strip().lower() for arg in sys.argv[1:] if arg.strip()]
@@ -704,12 +682,16 @@ print(f"{BLUE}    Open5GS 5G SA + Kamailio IMS Multi-PLMN Voice Test Suite{NC}")
 print(f"{BLUE}============================================================{NC}")
 
 print(f"\n{CYAN}[1/2] Performing SIP Digest Registrations...{NC}")
-reg_ok = True
-for ue_key in sorted(required_ues):
-    if not register_ue(ue_key):
-        reg_ok = False
+results = {"registrations": {ue_key: register_ue(ue_key) for ue_key in sorted(required_ues)}, "calls": []}
 
-if not reg_ok:
+def save_results():
+    path = os.environ.get("IMS_RESULTS_FILE")
+    if path:
+        with open(path, "w") as f:
+            json.dump(results, f, indent=2)
+
+save_results()
+if not all(results["registrations"].values()):
     print(f"{RED}[✗] Registration failed for one or more UEs.{NC}")
     sys.exit(1)
 
@@ -717,8 +699,11 @@ print(f"\n{CYAN}[2/2] Validating SIP Signaling & RTPEngine Media Flows...{NC}")
 success = True
 for c1, c2, desc, dur in call_scenarios:
     print(f"\n{YELLOW}▶ Scenario: {desc}{NC}")
-    if not run_call(c1, c2, duration_secs=dur):
+    call = run_call(c1, c2, duration_secs=dur)
+    results["calls"].append(call)
+    if call["error"] or not call["charging_ok"] or not all(m["ok"] for m in call["media"]):
         success = False
+save_results()
 
 print(f"\n{BLUE}============================================================{NC}")
 if success:

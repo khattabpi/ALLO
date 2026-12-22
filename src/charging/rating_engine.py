@@ -6,8 +6,23 @@ import math
 import uuid
 import datetime
 from typing import Optional, Dict, Any, Tuple
-from .models import UsageEvent, RatedEvent, Tariff, Account
+from .models import UsageEvent, RatedEvent, Tariff, Account, TERMINATING, round4
 from .database import Database
+
+
+def calculate_charge(tariff: Tariff, units: float) -> Tuple[float, float, float, float]:
+    """(billable units, setup, usage, total). The same arithmetic, in the same order, as
+    charging_rating:calculate_charge in the Erlang engine. Zero usage is free, setup included."""
+    if units == 0:
+        return 0, 0.0, 0.0, 0.0
+    billable = max(units, float(tariff.min_units))
+    if tariff.rounding_policy == "CEIL":
+        billable = math.ceil(billable / tariff.granularity_units) * tariff.granularity_units
+    else:
+        billable = math.floor(billable + 0.5)
+    usage = round4(billable * (tariff.unit_rate / tariff.unit_size))
+    return billable, tariff.setup_charge, usage, round4(tariff.setup_charge + usage)
+
 
 class RatingEngine:
     def __init__(self, db: Optional[Database] = None):
@@ -15,65 +30,26 @@ class RatingEngine:
 
     def lookup_account_by_identifier(self, identifier: Optional[str]) -> Optional[Account]:
         """Resolves charging account by IMSI, SIP URI, MSISDN, or Account ID."""
-        if not identifier:
-            return None
         with self.db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("""
-            SELECT * FROM charging_accounts 
-            WHERE sip_uri = ? OR imsi = ? OR msisdn = ? OR id = ?;
-            """, (identifier, identifier, identifier, identifier))
-            row = cur.fetchone()
-            if row:
-                return Account(**dict(row))
-        return None
+            row = self.db.find_account(con, identifier)
+        return Account(**dict(row)) if row else None
 
     def resolve_account(self, event: UsageEvent) -> Optional[Account]:
-        """Resolves charging account for the event's caller."""
-        if event.caller_uri:
-            acc = self.lookup_account_by_identifier(event.caller_uri)
-            if acc:
-                return acc
-        if event.caller_id:
-            acc = self.lookup_account_by_identifier(event.caller_id)
+        """The payer: the callee for a terminating leg, otherwise the caller."""
+        if event.leg == TERMINATING:
+            identifiers = (event.callee_uri, event.callee_id)
+        else:
+            identifiers = (event.caller_uri, event.caller_id)
+        for identifier in identifiers:
+            acc = self.lookup_account_by_identifier(identifier)
             if acc:
                 return acc
         return None
 
     def classify_destination(self, event: UsageEvent, account: Account) -> str:
-        """
-        Determines if the session is domestic or roaming based on:
-        1. Caller's serving PLMN vs Home PLMN (Originating Roaming)
-        2. Callee's serving PLMN vs Home PLMN (Terminating Roaming)
-        3. Event origin/destination PLMN indicators
-        """
-        # 1. Check if caller is roaming (Serving PLMN != Home PLMN)
-        caller_serving_plmn = event.origin_plmn or account.serving_plmn
-        if caller_serving_plmn and caller_serving_plmn != account.plmn:
-            return "roaming_vplmn"
-
-        # 2. Check Voice Destination
-        if event.service_type == "voice":
-            callee_id = event.callee_uri or event.callee_id
-            if callee_id:
-                callee_acc = self.lookup_account_by_identifier(callee_id)
-                if callee_acc:
-                    callee_serving_plmn = event.destination_plmn or callee_acc.serving_plmn
-                    if callee_serving_plmn and callee_serving_plmn != callee_acc.plmn:
-                        return "roaming_vplmn"
-                    # If callee is in an external network outside home PLMN group
-                    if callee_acc.plmn != account.plmn and not (account.plmn.startswith("602/") and callee_acc.plmn.startswith("602/")):
-                        return "roaming_vplmn"
-
-            if event.destination_plmn and event.destination_plmn != account.plmn and not (account.plmn.startswith("602/") and event.destination_plmn.startswith("602/")):
-                return "roaming_vplmn"
-
-        # 3. Check Data Destination
-        elif event.service_type == "data":
-            if event.origin_plmn and event.origin_plmn != account.plmn:
-                return "roaming_vplmn"
-
-        return "domestic"
+        """Price class: where the paying subscriber is served, never where the other party is."""
+        serving_plmn = event.origin_plmn or account.serving_plmn
+        return "roaming_vplmn" if serving_plmn and serving_plmn != account.plmn else "domestic"
 
     def select_tariff(self, rate_plan_id: str, service_type: str, destination_type: str, dnn: str = "any") -> Optional[Tariff]:
         """Selects the best matching tariff rule."""
@@ -116,11 +92,19 @@ class RatingEngine:
                 total_charge=0.0,
                 currency="LAB",
                 rating_status="REJECTED",
-                rejection_reason=f"Unable to resolve charging account for caller: uri={event.caller_uri}, id={event.caller_id}",
+                rejection_reason=f"Unable to resolve charging account for {event.leg} leg: caller={event.caller_uri or event.caller_id}, callee={event.callee_uri or event.callee_id}",
                 rating_explanation="Rating failed: Unidentified subscriber."
             )
 
         destination_type = self.classify_destination(event, account)
+        if event.leg == TERMINATING and destination_type == "domestic":
+            return RatedEvent(
+                id=f"rated-{event.id}", usage_id=event.id, account_id=account.id,
+                service_type=event.service_type, destination_type=destination_type, tariff_id="NONE",
+                raw_quantity=event.duration_seconds, billable_units=0.0, setup_charge=0.0,
+                duration_charge=0.0, total_charge=0.0, currency=account.currency, rating_status="NOT_CHARGED",
+                rating_explanation="Not charged: the recipient is in the home network"
+            )
         dnn = event.dnn or "any"
         tariff = self.select_tariff(account.rate_plan, event.service_type, destination_type, dnn)
 
@@ -146,18 +130,7 @@ class RatingEngine:
         # Mathematical Rating Calculation
         if event.service_type == "voice":
             raw_qty = max(0.0, float(event.duration_seconds))
-            if raw_qty == 0.0:
-                # 0-second call (e.g. instant cancel or unanswered)
-                billable_units = 0.0
-                setup = 0.0
-                usage_cost = 0.0
-            else:
-                billable_units = max(raw_qty, float(tariff.min_units))
-                if tariff.rounding_policy == "CEIL":
-                    billable_units = math.ceil(billable_units / tariff.granularity_units) * tariff.granularity_units
-                setup = tariff.setup_charge
-                usage_cost = (billable_units / tariff.unit_size) * tariff.unit_rate
-            total = round(setup + usage_cost, 4)
+            billable_units, setup, usage_cost, total = calculate_charge(tariff, raw_qty)
 
             explanation = (
                 f"[Voice Rating] Plan: {account.rate_plan} | Tariff: {tariff.id} ({destination_type}) | "
@@ -168,17 +141,7 @@ class RatingEngine:
 
         elif event.service_type == "data":
             raw_qty = float(event.bytes_uploaded + event.bytes_downloaded)
-            if raw_qty == 0:
-                billable_units = 0.0
-                setup = 0.0
-                usage_cost = 0.0
-            else:
-                billable_units = max(raw_qty, float(tariff.min_units))
-                if tariff.rounding_policy == "CEIL":
-                    billable_units = math.ceil(billable_units / tariff.granularity_units) * tariff.granularity_units
-                setup = tariff.setup_charge
-                usage_cost = (billable_units / tariff.unit_size) * tariff.unit_rate
-            total = round(setup + usage_cost, 4)
+            billable_units, setup, usage_cost, total = calculate_charge(tariff, raw_qty)
 
             explanation = (
                 f"[Data Rating] Plan: {account.rate_plan} | Tariff: {tariff.id} (DNN: {dnn}, {destination_type}) | "

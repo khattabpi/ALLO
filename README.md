@@ -267,7 +267,7 @@ flowchart LR
     GUI --> API --> AUDIT
 ~~~
 
-Tariff selection uses service type, destination classification (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
+Each leg of a call is billed separately: the caller pays the originating leg, and a roaming recipient pays its own incoming leg. Both engines follow [Charging Rules](docs/charging/charging-rules.md) and are tested against the same cases (`tests/charging-cases.json`). Tariff selection uses service type, where the paying subscriber is served (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
 
 The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service keeps its own ledger file, seeded from configured defaults on first start. Do not assume every endpoint uses the same persistence store.
 
@@ -329,11 +329,12 @@ Telemetry sources are mixed and should be interpreted per metric:
 | Kind | Metrics |
 | --- | --- |
 | Measured at scrape time | Pod readiness/restarts; `open5gs_5gc_nf_status` (Open5GS deployment readiness — every NF reports `0` when the deployments cannot be listed); Kamailio registrations, dialogs, SIP methods and CDR counts/durations; P-CSCF SIP OPTIONS probe (falls back to deployment readiness); I-/S-CSCF pod readiness; RTPEngine NG ping/statistics; `ogstun` GTP-U byte counters |
-| Measured only where the exporter can see the host | N2 association state (UERANSIM gNB log in `/tmp`; otherwise the scenario value `1`); per-UE usage counters (host UE namespaces; otherwise `0`); QoE gauges (`/tmp/kpi-latest.json`; otherwise built-in baseline values such as MOS 4.40). In the default kind deployment none of these sources is visible, so the in-cluster exporter publishes the fallbacks. |
+| Measured only where the exporter can see the host | N2 association state (UERANSIM gNB log in `/tmp`; otherwise the scenario value `1`); per-UE usage counters (host UE namespaces; otherwise `0`). In the default kind deployment neither source is visible, so the in-cluster exporter publishes the fallbacks. |
+| Measured by `measure-kpis.sh` | QoE gauges (PDD, CST, CSSR, loss, jitter, R-factor, estimated MOS). They have no data until the script has run, and again one hour later |
 | Fixed lab scenario values | Registered UEs, PDU sessions, PFCP N4 state, roaming attachment / LBO / success rate, charging account counts, the TOPUP count, insufficient-balance and reconciliation-failure counters |
 | Derived, not measured | Revenue and balance gauges (CDR totals × configured rates, not the charging ledger, ignoring top-ups) |
 
-Scenario values carry `[lab scenario value, not measured]` in their Prometheus `# HELP` text (N2 and QoE say when they fall back), and alerts built on them (N4, PDU, roaming, reconciliation, and N2 in-cluster) cannot fire. `measure-kpis.sh` writes `/tmp/kpi-latest.json` on the host, but the exporter pod reads the kind node's `/tmp`, so QoE panels show the exporter defaults unless that file is copied into the node container. The Kubernetes ConfigMap embeds [`scripts/telecom-exporter.py`](scripts/telecom-exporter.py) verbatim: after editing the script run `python3 scripts/sync-exporter-configmap.py` (the unit tests fail when the two drift). See the [metrics source map](docs/observability/metrics-source-map.md) before treating a panel as a direct measurement.
+Scenario values carry `[lab scenario value, not measured]` in their Prometheus `# HELP` text (N2 says when it falls back). No alert rule uses them; see [the alert audit](docs/observability/alerting.md#removed-rules). `measure-kpis.sh` copies its result into the kind node, where the exporter pod reads it. The Kubernetes ConfigMap embeds [`scripts/telecom-exporter.py`](scripts/telecom-exporter.py) verbatim: after editing the script run `python3 scripts/sync-exporter-configmap.py` (the unit tests fail when the two drift). See the [metrics source map](docs/observability/metrics-source-map.md) before treating a panel as a direct measurement.
 
 ### Grafana dashboard
 
@@ -440,15 +441,7 @@ cd ..
 The Kubernetes manifests reference `ims-node:latest` for Kamailio, RTPEngine, and the telecom exporter. Build it in the rootful Podman image store used by the kind setup:
 
 ~~~bash
-sudo podman build -t ims-node:latest -f - . <<'EOF'
-FROM debian:12-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    kamailio kamailio-sqlite-modules kamailio-extra-modules \
-    kamailio-utils-modules kamailio-presence-modules \
-    rtpengine python3 bash iproute2 iptables procps ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-EOF
+sudo podman build -t ims-node:latest k8s/ims
 ~~~
 
 The bootstrap script attempts to preload locally available images into kind. Open5GS is referenced by the manifests as `gradiant/open5gs:2.8.0`; MongoDB is `mongo:8.0`.
@@ -568,7 +561,7 @@ The following ports are configured by the repository. `172.19.0.2` is the kind n
 | Home / visited AMF N2 | `172.19.0.2:38412` / `172.19.0.2:38413` | NGAP over SCTP |
 | UPF N3 / N4 | `172.19.0.2:2152` / `172.19.0.2:8805` | GTP-U / PFCP over UDP |
 | IMS P-CSCF | `10.46.0.1:5060` | SIP ingress on the IMS data path |
-| RTPEngine | `10.46.0.1:22222` | NG control over UDP; RTP relay ports are configured separately |
+| RTPEngine | `127.0.0.1:22222` on the node | NG control over UDP, for the P-CSCF and the exporter only; RTP relay ports are configured separately |
 
 ### Control Center API surface
 
