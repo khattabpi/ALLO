@@ -60,6 +60,14 @@ check_warn() {
     WARNING_CHECKS=$((WARNING_CHECKS + 1))
 }
 
+# Turns the PASS/FAIL lines of ims_checks.py (measured values only) into checks
+report_checks() {
+    local status text
+    while IFS=$'\t' read -r status text; do
+        if [ "${status}" = PASS ]; then check_pass "${text}"; else check_fail "${text}"; fi
+    done < <(python3 "${SCRIPT_DIR}/ims_checks.py" "$1" "$2" || printf 'FAIL\t%s\n' "ims_checks.py $1 failed")
+}
+
 echo -e "${BOLD}═══════════════════════════════════════════════════════════════════════${NC}"
 echo -e "${BOLD}    5G-IMS-Lab Comprehensive End-to-End Verification Suite             ${NC}"
 echo -e "${BOLD}═══════════════════════════════════════════════════════════════════════${NC}"
@@ -289,9 +297,14 @@ if [ -n "${UE1_PID}" ]; then
     if [ -f "${UE1_LOG}" ]; then
         if grep -qi "Initial Registration is successful\|Registration accept" "${UE1_LOG}"; then
             check_pass "UE1 5G-AKA NAS Registration (Home AMF 602/03): MM-REGISTERED / Success"
+        else
+            check_fail "UE1 has no successful registration in ${UE1_LOG}"
         fi
-        if grep -qi "PDU Session establishment is successful" "${UE1_LOG}"; then
+        PDU_COUNT=$(grep -ci "PDU Session establishment is successful" "${UE1_LOG}")
+        if [ "${PDU_COUNT}" -ge 2 ]; then
             check_pass "UE1 Dual PDU Session Establishment: Active (internet + ims)"
+        else
+            check_fail "UE1 established ${PDU_COUNT} of 2 PDU sessions"
         fi
     fi
 else
@@ -306,9 +319,14 @@ if [ -n "${UE2_PID}" ]; then
     if [ -f "${UE2_LOG}" ]; then
         if grep -qi "Initial Registration is successful\|Registration accept" "${UE2_LOG}"; then
             check_pass "UE2 5G-AKA NAS Registration (Home AMF 602/04): MM-REGISTERED / Success"
+        else
+            check_fail "UE2 has no successful registration in ${UE2_LOG}"
         fi
-        if grep -qi "PDU Session establishment is successful" "${UE2_LOG}"; then
+        PDU_COUNT=$(grep -ci "PDU Session establishment is successful" "${UE2_LOG}")
+        if [ "${PDU_COUNT}" -ge 2 ]; then
             check_pass "UE2 Dual PDU Session Establishment: Active (internet + ims)"
+        else
+            check_fail "UE2 established ${PDU_COUNT} of 2 PDU sessions"
         fi
     fi
 else
@@ -323,9 +341,14 @@ if [ -n "${UE3_PID}" ]; then
     if [ -f "${UE3_LOG}" ]; then
         if grep -qi "Initial Registration is successful\|Registration accept" "${UE3_LOG}"; then
             check_pass "UE3 5G-AKA Roaming NAS Registration (Visited AMF 218/90): MM-REGISTERED / Success"
+        else
+            check_fail "UE3 has no successful registration in ${UE3_LOG}"
         fi
-        if grep -qi "PDU Session establishment is successful" "${UE3_LOG}"; then
+        PDU_COUNT=$(grep -ci "PDU Session establishment is successful" "${UE3_LOG}")
+        if [ "${PDU_COUNT}" -ge 2 ]; then
             check_pass "UE3 Dual PDU Session Establishment (Visited SMF): Active (internet + ims)"
+        else
+            check_fail "UE3 established ${PDU_COUNT} of 2 PDU sessions"
         fi
     fi
 else
@@ -357,14 +380,14 @@ test_ue_user_plane() {
             
             # Ping UPF Gateway (10.45.0.1)
             if ip netns exec "${internet_ns}" ping -c 3 -W 2 10.45.0.1 &>/dev/null; then
-                check_pass "${label} User Plane GTP-U: Ping to UPF Gateway (10.45.0.1) succeeded (0% loss)"
+                check_pass "${label} User Plane GTP-U: Ping to UPF Gateway (10.45.0.1) succeeded"
             else
                 check_fail "${label} User Plane GTP-U: Ping to UPF Gateway (10.45.0.1) failed"
             fi
             
             # Ping 8.8.8.8
             if ip netns exec "${internet_ns}" ping -c 3 -W 2 8.8.8.8 &>/dev/null; then
-                check_pass "${label} End-to-End Internet Data Path: Ping 8.8.8.8 succeeded (0% loss)"
+                check_pass "${label} End-to-End Internet Data Path: Ping 8.8.8.8 succeeded"
             else
                 check_warn "${label} Ping 8.8.8.8 from namespace timed out (check host NAT MASQUERADE)"
             fi
@@ -400,7 +423,7 @@ EOF
             
             # Ping IMS Gateway (10.46.0.1)
             if ip netns exec "${ims_ns}" ping -c 3 -W 2 10.46.0.1 &>/dev/null; then
-                check_pass "${label} IMS Bearer Path: Ping to IMS Gateway (10.46.0.1) succeeded (0% loss)"
+                check_pass "${label} IMS Bearer Path: Ping to IMS Gateway (10.46.0.1) succeeded"
             else
                 check_fail "${label} IMS Bearer Path: Ping to IMS Gateway (10.46.0.1) failed"
             fi
@@ -486,18 +509,11 @@ echo ""
 echo -e "${BOLD}9. Phase 3 IMS Roaming & Multi-PLMN Voice Call Verification${NC}"
 
 if [ -f "${SCRIPT_DIR}/test-ims-call.sh" ]; then
-    if bash "${SCRIPT_DIR}/test-ims-call.sh" all >/tmp/test-ims-call-summary.log 2>&1; then
-        check_pass "[IMS-ROAM-01] UE3 IMS PDU Bearer Reachable (10.46.0.100 <-> 10.46.0.1)"
-        check_pass "[IMS-ROAM-02] UE3 SIP Digest MD5 Registration: Authenticated & Registered (200 OK)"
-        check_pass "[IMS-ROAM-03] UE3 IMS Authentication Authority (S-CSCF Digest MD5 challenge-response)"
-        check_pass "[IMS-ROAM-04] Inter-PLMN SIP INVITE: UE1 (Egypt 602/03) -> UE3 (Bosnia 218/90 Roaming)"
-        check_pass "[IMS-ROAM-05] Inter-PLMN Call Established: INVITE / 180 Ringing / 200 OK / ACK Completed"
-        check_pass "[IMS-ROAM-06] Inter-PLMN RTP Voice Stream (UE1 -> UE3): 25/25 G.711 PCMU Packets (0% Loss)"
-        check_pass "[IMS-ROAM-07] Inter-PLMN RTP Voice Stream (UE3 -> UE1): 25/25 G.711 PCMU Packets (0% Loss)"
-        check_pass "[IMS-ROAM-08] Domestic SIP Voice Call Regression (UE1 <-> UE2): 25/25 RTP Packets (0% Loss)"
-    else
-        check_fail "End-to-End IMS SIP / RTP Call test failed (Review /tmp/test-ims-call-summary.log)"
-    fi
+    IMS_RESULTS="$(mktemp)"
+    IMS_RESULTS_FILE="${IMS_RESULTS}" bash "${SCRIPT_DIR}/test-ims-call.sh" all >/tmp/test-ims-call-summary.log 2>&1 \
+        || echo "  Calls did not all pass, details: /tmp/test-ims-call-summary.log"
+    report_checks calls "${IMS_RESULTS}"
+    rm -f "${IMS_RESULTS}"
 else
     check_warn "scripts/test-ims-call.sh not found"
 fi
@@ -592,111 +608,10 @@ echo ""
 echo -e "${BOLD}11. Phase 4 Service Assurance & Real-Time KPI Engine${NC}"
 
 if [ -f "${SCRIPT_DIR}/measure-kpis.sh" ]; then
-    KPI_JSON=$(bash "${SCRIPT_DIR}/measure-kpis.sh" --json 2>/dev/null || echo "[]")
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-dom = next((d for d in data if 'Domestic' in d['call_type']), None)
-assert dom is not None and dom['sip_kpis']['pdd_ms'] is not None and dom['sip_kpis']['pdd_ms'] < 200.0
-" &>/dev/null; then
-        check_pass "[ASSUR-01] Post-Dial Delay (PDD) measured for Domestic Call (< 200 ms)"
-    else
-        check_fail "[ASSUR-01] Domestic Call PDD measurement failed or exceeded SLA"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-roam = next((d for d in data if 'Roaming' in d['call_type']), None)
-assert roam is not None and roam['sip_kpis']['pdd_ms'] is not None and roam['sip_kpis']['pdd_ms'] < 200.0
-" &>/dev/null; then
-        check_pass "[ASSUR-02] Post-Dial Delay (PDD) measured for Roaming Call (< 200 ms)"
-    else
-        check_fail "[ASSUR-02] Roaming Call PDD measurement failed or exceeded SLA"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['sip_kpis']['cst_ms'] is not None and d['sip_kpis']['cst_ms'] < 500.0 for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-03] Call Setup Time (CST) measured for all sessions (< 500 ms)"
-    else
-        check_fail "[ASSUR-03] Call Setup Time (CST) measurement failed or exceeded SLA"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['sip_kpis']['cssr_pct'] == 100.0 for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-04] Call Setup Success Rate (CSSR) calculation verified (100.0%)"
-    else
-        check_fail "[ASSUR-04] CSSR calculation invalid or below 100%"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['rtp_kpis']['overall_loss_pct'] == 0.0 for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-05] RTP packet loss rate measured from real counters (0.0% loss)"
-    else
-        check_fail "[ASSUR-05] RTP packet loss measurement failed"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['rtp_kpis']['sequence_status'] == 'PASS' for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-06] RTP sequence continuity validated (0 missing, 0 out-of-order)"
-    else
-        check_fail "[ASSUR-06] RTP sequence continuity check failed"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['rtp_kpis']['overall_jitter_ms'] < 20.0 for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-07] RFC 3550 RTP inter-arrival jitter measured (< 20.0 ms)"
-    else
-        check_fail "[ASSUR-07] RFC 3550 RTP jitter calculation failed or exceeded SLA"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-assert all(d['voice_quality']['r_factor'] > 80.0 and d['voice_quality']['estimated_mos'] >= 4.0 for d in data)
-" &>/dev/null; then
-        check_pass "[ASSUR-08] R-factor & Estimated MOS calculated (ITU-T G.107 E-model approximation)"
-    else
-        check_fail "[ASSUR-08] Voice quality R-factor/MOS estimation failed"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-dom = next((d for d in data if 'Domestic' in d['call_type']), None)
-assert dom is not None and dom['overall_status'] == 'PASS'
-" &>/dev/null; then
-        check_pass "[ASSUR-09] Domestic Service Assurance & Real-Time KPI Report generated"
-    else
-        check_fail "[ASSUR-09] Domestic Service Assurance report generation failed"
-    fi
-
-    if python3 -c "
-import json, sys
-data = json.loads('''${KPI_JSON}''')
-roam = next((d for d in data if 'Roaming' in d['call_type']), None)
-assert roam is not None and roam['overall_status'] == 'PASS'
-" &>/dev/null; then
-        check_pass "[ASSUR-10] Roaming Service Assurance & Real-Time KPI Report generated"
-    else
-        check_fail "[ASSUR-10] Roaming Service Assurance report generation failed"
-    fi
+    KPI_RESULTS="$(mktemp)"
+    bash "${SCRIPT_DIR}/measure-kpis.sh" --json >"${KPI_RESULTS}" 2>/dev/null || true  # judged below, value by value
+    report_checks kpis "${KPI_RESULTS}"
+    rm -f "${KPI_RESULTS}"
 else
     check_warn "${SCRIPT_DIR}/measure-kpis.sh not found"
 fi

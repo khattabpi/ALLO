@@ -237,6 +237,10 @@ sudo bash scripts/test-ims-call.sh custom ue1 ue3 15
 
 ### 5.2 Voice Quality Assurance & KPI Measurement (`scripts/measure-kpis.sh`)
 
+Each call type is dialled three times (`KPI_CALLS` changes this) and the call setup success rate is answered / dialled. The script exits `1` when a KPI misses its target or could not be measured. Targets: PDD < 200 ms, CST < 500 ms, CSSR 100 %, RTP loss ≤ 1 %, jitter < 20 ms, estimated MOS ≥ 4.0.
+
+`scripts/test-ims-call.sh` is the simpler "does audio flow" test: it fails when either side received less than 95 % of the RTP packets the other side sent.
+
 Measure RFC 3550 RTP jitter, packet loss, Post-Dial Delay (PDD), Call Setup Time (CST), and ITU-T G.107 MOS:
 
 ```bash

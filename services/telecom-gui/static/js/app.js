@@ -591,7 +591,7 @@ const app = {
     if (tickerAudit) tickerAudit.textContent = `AUDIT: ${data.revenue?.reconciliation_status || "UNKNOWN"}`;
 
     const tickerMos = document.getElementById("ticker-mos");
-    if (tickerMos) tickerMos.textContent = `${data.qoe_kpis?.mos_score ?? "—"} (${data.qoe_kpis?.mos_rating || "Unavailable"})`;
+    if (tickerMos) tickerMos.textContent = data.qoe_kpis?.mos_score == null ? "No data" : `${data.qoe_kpis.mos_score} (${data.qoe_kpis.mos_rating})`;
 
     // KPI Cards
     const kpi5g = document.getElementById("kpi-5gc-status");
@@ -604,10 +604,12 @@ const app = {
     if (kpiRevAvail) kpiRevAvail.textContent = `Avail: ${this.formatNumber(data.revenue?.total_available)} LAB • ${data.revenue?.active_accounts ?? "—"} Accounts`;
 
     const kpiMos = document.getElementById("kpi-qoe-mos");
-    if (kpiMos) kpiMos.textContent = `${data.qoe_kpis?.mos_score ?? "—"} MOS`;
+    if (kpiMos) kpiMos.textContent = data.qoe_kpis?.mos_score == null ? "No data" : `${data.qoe_kpis.mos_score} MOS`;
 
     const kpiQoeStats = document.getElementById("kpi-qoe-stats");
-    if (kpiQoeStats) kpiQoeStats.textContent = `CSSR: ${data.qoe_kpis?.cssr_percent ?? "—"}% • Jitter: ${data.qoe_kpis?.jitter_ms ?? "—"} ms`;
+    if (kpiQoeStats) kpiQoeStats.textContent = data.qoe_kpis?.cssr_percent == null
+      ? "Run scripts/measure-kpis.sh to measure"
+      : `CSSR: ${data.qoe_kpis.cssr_percent}% • Jitter: ${data.qoe_kpis.jitter_ms ?? "—"} ms`;
 
     // Only render NF names and up state actually returned by the overview API.
     const nfsTbody = document.getElementById("overview-nfs-tbody");
@@ -1029,16 +1031,19 @@ const app = {
 
     if (runnerLog) runnerLog.textContent = data.raw_output || data.message || JSON.stringify(data, null, 2);
 
+    const rtp = (data.rtp || []).map(m => `${m.direction}: ${m.received}/${m.sent}`).join(", ") || "not measured";
+
     if (data.success) {
       if (runnerStatus) {
         runnerStatus.className = "badge badge-success";
-        runnerStatus.textContent = `COMPLETED (${data.elapsed_seconds}s, 0% Loss)`;
+        runnerStatus.textContent = `COMPLETED (${data.elapsed_seconds ?? "—"}s, RTP received ${rtp})`;
       }
       if (runnerStats) {
         runnerStats.innerHTML = `
           <div><strong>Call Scenario:</strong> ${data.scenario || 'VoNR Voice Call'}</div>
-          <div><strong>Call Duration:</strong> <code>${data.elapsed_seconds}s</code></div>
-          <div><strong>Rated Charge:</strong> <span class="text-blue">${(data.rated_charge || 0).toFixed(4)} LAB</span> (${data.tariff_id || 'Rated'})</div>
+          <div><strong>Call Duration:</strong> <code>${data.elapsed_seconds ?? "—"}s</code></div>
+          <div><strong>RTP Received:</strong> ${this.escapeHtml(rtp)}</div>
+          <div><strong>Rated Charge:</strong> <span class="text-blue">${(data.rated_charge || 0).toFixed(4)} LAB</span> (${(data.charges || []).map(c => `${this.escapeHtml(c.account_id)}: ${c.amount.toFixed(4)}`).join(", ") || "not charged"})</div>
           <div><strong>Transaction ID:</strong> <code>${data.transaction_id || 'N/A'}</code></div>
           <div><strong>Available Balance:</strong> <span class="text-blue">${data.new_available_balance !== null && data.new_available_balance !== undefined ? data.new_available_balance.toFixed(4) + ' LAB' : 'Updated'}</span></div>
         `;

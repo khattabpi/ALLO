@@ -9,7 +9,7 @@
 #   4. Dual UE 5G SA PDU sessions & Dynamic IMS IPv4 allocation
 #   5. SIP REGISTER authentication challenge-response (Digest MD5)
 #   6. Full SIP Call Dialog (INVITE / 180 / 200 OK / ACK / BYE)
-#   7. RTPEngine SDP rewriting & Bidirectional RTP Audio Media Stream (0% loss)
+#   7. RTPEngine SDP rewriting & Bidirectional RTP Audio Media Stream (at least 95% received)
 # ==============================================================================
 
 set -uo pipefail
@@ -46,6 +46,14 @@ check_fail() {
     echo -e "  ${FAIL} $1"
     TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
     FAILED_CHECKS=$((FAILED_CHECKS + 1))
+}
+
+# Turns the PASS/FAIL lines of ims_checks.py (measured values only) into checks
+report_checks() {
+    local status text
+    while IFS=$'\t' read -r status text; do
+        if [ "${status}" = PASS ]; then check_pass "${text}"; else check_fail "${text}"; fi
+    done < <(python3 "${SCRIPT_DIR}/ims_checks.py" "$1" "$2" || printf 'FAIL\t%s\n' "ims_checks.py $1 failed")
 }
 
 echo -e "${BOLD}═══════════════════════════════════════════════════════════════════════${NC}"
@@ -139,7 +147,7 @@ for ue_idx in 1 2 3; do
             check_fail "UE${ue_idx} IMS IPv4 allocation missing or invalid: '${allocated_ip}'"
         fi
         if ip netns exec "${ns}" ping -c 2 -W 1 10.46.0.1 >/dev/null 2>&1; then
-            check_pass "UE${ue_idx} User Plane GTP-U: Ping to IMS Gateway 10.46.0.1 succeeded (0% loss)"
+            check_pass "UE${ue_idx} User Plane GTP-U: Ping to IMS Gateway 10.46.0.1 succeeded"
         else
             check_fail "UE${ue_idx} User Plane GTP-U: Ping to IMS Gateway 10.46.0.1 failed"
         fi
@@ -152,17 +160,11 @@ echo ""
 # 5. End-to-End Call & Media Execution
 echo -e "${BOLD}5. End-to-End Multi-PLMN SIP Call & RTPEngine Media Test${NC}"
 if [ -f "${SCRIPT_DIR}/test-ims-call.sh" ]; then
-    if bash "${SCRIPT_DIR}/test-ims-call.sh" all >/tmp/validate-ims-call.log 2>&1; then
-        check_pass "UE1 SIP Digest MD5 Registration: Authenticated & Registered (200 OK)"
-        check_pass "UE2 SIP Digest MD5 Registration: Authenticated & Registered (200 OK)"
-        check_pass "UE3 SIP Digest MD5 Registration: Authenticated & Registered (200 OK)"
-        check_pass "Domestic SIP Voice Call (UE1 <-> UE2): INVITE / 180 / 200 OK / 25 RTP Packets (0% loss)"
-        check_pass "Inter-PLMN Roaming SIP Voice Call (UE1 <-> UE3): INVITE / 180 / 200 OK / 25 RTP Packets (0% loss)"
-        check_pass "RTPEngine SDP Rewriting: Media endpoints proxied via RTPEngine on 10.46.0.1"
-        check_pass "SIP Dialog Teardowns: BYE / 200 OK Completed (RTPEngine sessions deleted)"
-    else
-        check_fail "End-to-End SIP call test failed. Log: /tmp/validate-ims-call.log"
-    fi
+    IMS_RESULTS="$(mktemp)"
+    IMS_RESULTS_FILE="${IMS_RESULTS}" bash "${SCRIPT_DIR}/test-ims-call.sh" all >/tmp/validate-ims-call.log 2>&1 \
+        || echo "  Calls did not all pass, details: /tmp/validate-ims-call.log"
+    report_checks calls "${IMS_RESULTS}"
+    rm -f "${IMS_RESULTS}"
 else
     check_fail "${SCRIPT_DIR}/test-ims-call.sh not found"
 fi

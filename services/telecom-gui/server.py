@@ -297,6 +297,28 @@ def mos_rating(mos):
     return "Poor"
 
 
+def parse_call_output(stdout):
+    """What test-ims-call.sh printed about a call: one charge per billed leg and the received RTP."""
+    legs = re.findall(r"Charging, (\w+) leg \(([\w-]+)\):(?:\x1b\[0m)?\s*\n"
+                      r"\s*Status: \w+ \| Rated Charge: ([0-9.]+) LAB \(([^)]+)\)\s*\n"
+                      r"\s*Balance Available: ([0-9.]+) LAB .*?Tx: ([\w-]+)", stdout)
+    charges = [{"leg": leg, "account_id": account, "amount": float(amount), "tariff_id": tariff,
+                "available_balance": float(available), "transaction_id": tx}
+               for leg, account, amount, tariff, available, tx in legs]
+    rtp = [{"direction": d, "received": int(r), "sent": int(s)}
+           for d, r, s in re.findall(r"RTP (ue\d -> ue\d): received (\d+)/(\d+) packets", stdout)]
+    duration = re.search(r"Duration:\s*([0-9.]+)s", stdout)
+    return {
+        "elapsed_seconds": float(duration.group(1)) if duration else None,
+        "rated_charge": round(sum(c["amount"] for c in charges), 4),
+        "tariff_id": ", ".join(c["tariff_id"] for c in charges) or "N/A",
+        "transaction_id": ", ".join(c["transaction_id"] for c in charges) or "N/A",
+        "new_available_balance": charges[0]["available_balance"] if charges else None,
+        "charges": charges,
+        "rtp": rtp,
+    }
+
+
 def get_netns_stats(imsi, dnn, psi):
     """Fetch real byte/packet counters for a UE TUN interface in network namespace.
 
@@ -1079,29 +1101,12 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-        charge_m = re.search(r"Rated Charge:\s*([0-9.]+)\s*LAB\s*\(([^)]+)\)", stdout)
-        rated_charge = float(charge_m.group(1)) if charge_m else 0.0
-        tariff_id = charge_m.group(2) if charge_m else "N/A"
-
-        avail_m = re.search(r"Balance Available:\s*([0-9.]+)\s*LAB", stdout)
-        new_available = float(avail_m.group(1)) if avail_m else None
-
-        dur_m = re.search(r"Duration:\s*([0-9.]+)s", stdout)
-        actual_dur = float(dur_m.group(1)) if dur_m else 0.0
-
-        tx_m = re.search(r"Tx:\s*([a-zA-Z0-9_-]+)", stdout)
-        tx_id = tx_m.group(1) if tx_m else "N/A"
-
         acc_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=2.0)
 
         self.reply_json({
             "success": True,
             "message": "Call terminated by user (SIP BYE successfully exchanged)",
-            "elapsed_seconds": actual_dur,
-            "rated_charge": rated_charge,
-            "tariff_id": tariff_id,
-            "transaction_id": tx_id,
-            "new_available_balance": new_available,
+            **parse_call_output(stdout),
             "raw_output": stdout,
             "accounts": acc_data.get("accounts", [])
         })
@@ -1154,26 +1159,10 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         req_dur = float(dur_arg) if dur_arg else 1.0
         timeout_limit = max(req_dur + 20.0, 30.0)
 
-        start_time = time.time()
         try:
             res = run_privileged(argv, timeout=timeout_limit)
-            elapsed = round(time.time() - start_time, 2)
             stdout = res.stdout
             success = (res.returncode == 0) and ("PASSED" in stdout or "ALL IMS REGISTRATIONS" in stdout)
-
-            # Parse rated charge and tx ID from output if present
-            charge_m = re.search(r"Rated Charge:\s*([0-9.]+)\s*LAB\s*\(([^)]+)\)", stdout)
-            rated_charge = float(charge_m.group(1)) if charge_m else 0.0
-            tariff_id = charge_m.group(2) if charge_m else "N/A"
-
-            avail_m = re.search(r"Balance Available:\s*([0-9.]+)\s*LAB", stdout)
-            new_available = float(avail_m.group(1)) if avail_m else None
-
-            dur_m = re.search(r"Duration:\s*([0-9.]+)s", stdout)
-            actual_dur = float(dur_m.group(1)) if dur_m else elapsed
-
-            tx_m = re.search(r"Tx:\s*([a-zA-Z0-9_-]+)", stdout)
-            tx_id = tx_m.group(1) if tx_m else "N/A"
 
             # Get updated accounts
             acc_data = http_get_json(f"{ERLANG_CHARGING_URL}/v1/accounts", timeout=2.0)
@@ -1181,11 +1170,7 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
             self.reply_json({
                 "success": success,
                 "scenario": scenario_name,
-                "elapsed_seconds": actual_dur,
-                "rated_charge": rated_charge,
-                "tariff_id": tariff_id,
-                "transaction_id": tx_id,
-                "new_available_balance": new_available,
+                **parse_call_output(stdout),
                 "raw_output": stdout if stdout else res.stderr,
                 "accounts": acc_data.get("accounts", [])
             })
@@ -1276,17 +1261,15 @@ class TelecomApiHandler(BaseHTTPRequestHandler):
         """Run measure-kpis.sh and return exact RFC 3550 & ITU-T G.107 telemetry."""
         script_path = os.path.join(REPO_ROOT, "scripts", "measure-kpis.sh")
         try:
-            res = run_privileged(["bash", script_path, "--json"], timeout=20.0)
-            if res.returncode == 0 and res.stdout.strip():
-                # Extract JSON array from output
-                out = res.stdout.strip()
-                start_idx = out.find("[")
-                end_idx = out.rfind("]")
-                if start_idx != -1 and end_idx != -1:
-                    json_str = out[start_idx:end_idx + 1]
-                    data = json.loads(json_str)
-                    self.reply_json({"success": True, "kpi_reports": data})
-                    return
+            res = run_privileged(["bash", script_path, "--json"], timeout=120.0)
+            # The script prints the JSON report and exits 1 when a KPI missed its target.
+            try:
+                data = json.loads(res.stdout)
+            except ValueError:
+                data = None
+            if data:
+                self.reply_json({"success": True, "all_passed": res.returncode == 0, "kpi_reports": data})
+                return
             self.reply_error(f"KPI measurement failed: {res.stderr or res.stdout}", status=500)
         except Exception as e:
             self.reply_error(f"Measurement execution error: {str(e)}", status=500)

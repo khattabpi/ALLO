@@ -11,6 +11,10 @@
 #   bash scripts/measure-kpis.sh domestic    # Measure domestic call only (UE1 <-> UE2)
 #   bash scripts/measure-kpis.sh roaming     # Measure roaming call only (UE1 <-> UE3)
 #   bash scripts/measure-kpis.sh --json      # Output machine-readable JSON
+#
+# Each call type is dialled KPI_CALLS times (default 3) and CSSR is answered / dialled. The
+# targets are in ims_checks.py. Exit code: 0 when every KPI passed, 1 when one failed or could
+# not be measured. The result is also copied to the kind node, where the exporter reads it.
 # ─────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -35,16 +39,20 @@ export TARGET
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Ensure UERANSIM gNodeBs & UEs are running before measuring KPIs
-if ! ip netns list 2>/dev/null | grep -q "ueransim-602030000000001-ims-psi2" || \
-   ! ip netns list 2>/dev/null | grep -q "ueransim-602040000000002-ims-psi2" || \
-   ! ip netns list 2>/dev/null | grep -q "ueransim-602030000000003-ims-psi2"; then
-    echo "[!] UERANSIM UE network namespaces not found. Starting gNodeBs and UEs..."
+# (no "ip netns list | grep -q": with pipefail that can fail although the namespace exists)
+NAMESPACES="$(ip netns list 2>/dev/null || true)"
+if [[ "${NAMESPACES}" != *ueransim-602030000000001-ims-psi2* ||
+      "${NAMESPACES}" != *ueransim-602040000000002-ims-psi2* ||
+      "${NAMESPACES}" != *ueransim-602030000000003-ims-psi2* ]]; then
+    echo "[!] UERANSIM UE network namespaces not found. Starting gNodeBs and UEs..." >&2
     bash "${SCRIPT_DIR}/run-gnb.sh" all >/dev/null 2>&1 || true
-    bash "${SCRIPT_DIR}/run-ue.sh" all
+    bash "${SCRIPT_DIR}/run-ue.sh" all >&2
 fi
 
-python3 - <<'EOF'
+ALLO_SCRIPT_DIR="${SCRIPT_DIR}" python3 - <<'EOF'
 import sys, os, socket, re, time, threading, json, subprocess
+sys.path.insert(0, os.environ["ALLO_SCRIPT_DIR"])
+from ims_checks import analyze_rtp, kpi_report, kpi_result
 
 FORMAT = os.environ.get("FORMAT", "table")
 TARGET = os.environ.get("TARGET", "all")
@@ -53,6 +61,7 @@ PCSCF_IP = "10.46.0.1"
 SIP_PORT = 5060
 RTP_PORT = 10000
 NUM_PACKETS = 25
+KPI_CALLS = max(1, int(os.environ.get("KPI_CALLS", 3)))
 PACKET_INTERVAL = 0.020  # 20ms G.711 PCMU framing
 
 UE_MAP = {
@@ -124,27 +133,8 @@ assert '200 OK' in resp2.decode('latin1')
     if res.returncode != 0:
         raise RuntimeError(f"Registration failed for {ue_key}: {res.stderr}")
 
-def calc_emodel_mos(loss_pct, delay_ms, jitter_ms):
-    r0 = 93.2
-    d = max(delay_ms + jitter_ms, 10.0)
-    if d < 177.3:
-        id_val = 0.024 * d
-    else:
-        id_val = 0.024 * d + 0.11 * (d - 177.3)
-    ie = 0.0  # G.711 PCMU equipment impairment at 0 loss
-    bpl = 4.3 # Packet loss robustness factor for G.711
-    ie_eff = ie + (95.0 - ie) * (loss_pct / (loss_pct + bpl))
-    r = r0 - id_val - ie_eff
-    r = max(0.0, min(100.0, r))
-    if r <= 0:
-        mos = 1.0
-    elif r >= 100:
-        mos = 4.5
-    else:
-        mos = 1.0 + 0.035 * r + r * (r - 60.0) * (100.0 - r) * 7.0e-6
-    return round(r, 2), round(mos, 2)
-
-def measure_call_kpis(caller_key, callee_key, call_type_label):
+def measure_call(caller_key, callee_key):
+    """One call. Returns what was measured; "error" says what went wrong, if anything."""
     caller_info = UE_MAP[caller_key]
     callee_info = UE_MAP[callee_key]
     caller_ip, caller_ns = get_ue_ip(caller_info["imsi"])
@@ -162,8 +152,9 @@ rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 rtp_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
 rtp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 rtp_sock.bind(('{callee_ip}', {RTP_PORT}))
-rtp_sock.settimeout(8.0)
+rtp_sock.settimeout(1.0)  # silence this long means the stream is over
 
+print('ready', flush=True)
 invite_data, addr = s.recvfrom(4096)
 invite_str = invite_data.decode('latin1')
 
@@ -227,6 +218,8 @@ for i in range({NUM_PACKETS}):
     time.sleep(0.02)
 
 rx_thread.join(timeout=3.0)
+with open('/tmp/kpi_callee_res.json', 'w') as f:
+    json.dump({{'rx_packets': rx_packets}}, f)
 
 bye_data, bye_addr = s.recvfrom(4096)
 bye_str = bye_data.decode('latin1')
@@ -240,9 +233,6 @@ bye_ok = ('SIP/2.0 200 OK\\r\\n'
           f'Call-ID: {{call_id}}\\r\\nCSeq: {{bye_cseq}}\\r\\n'
           'Content-Length: 0\\r\\n\\r\\n')
 s.sendto(bye_ok.encode(), bye_addr)
-
-with open('/tmp/kpi_callee_res.json', 'w') as f:
-    json.dump({{'rx_packets': rx_packets, 'call_id': call_id}}, f)
 """
 
     caller_script = f"""import socket, re, time, threading, json, sys
@@ -256,7 +246,7 @@ rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 rtp_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
 rtp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 rtp_sock.bind(('{caller_ip}', {RTP_PORT}))
-rtp_sock.settimeout(8.0)
+rtp_sock.settimeout(1.0)  # silence this long means the stream is over
 
 sdp = ('v=0\\r\\n'
        f'o={caller_key} 2890844526 2890844526 IN IP4 {caller_ip}\\r\\n'
@@ -291,6 +281,8 @@ while t_200 is None:
     resp, addr = s.recvfrom(4096)
     resp_str = resp.decode('latin1')
     first_line = resp_str.split('\\r\\n')[0]
+    if int(first_line.split()[1]) >= 300:
+        sys.exit(f'INVITE answered with {{first_line}}')
     if '180 Ringing' in first_line and t_180 is None:
         t_180 = time.time()
     if '200 OK' in first_line:
@@ -341,6 +333,11 @@ for i in range({NUM_PACKETS}):
     time.sleep(0.02)
 
 rx_thread.join(timeout=3.0)
+# Saved before the BYE, so a failing BYE does not hide what was measured
+pdd_ms = round((t_180 - t_invite) * 1000.0, 2) if t_180 else None
+cst_ms = round((t_200 - t_invite) * 1000.0, 2)
+with open('/tmp/kpi_caller_res.json', 'w') as f:
+    json.dump({{'pdd_ms': pdd_ms, 'cst_ms': cst_ms, 'rx_packets': rx_packets}}, f)
 time.sleep(0.3)
 
 bye = (f'BYE {{contact_tgt}} SIP/2.0\\r\\n'
@@ -354,12 +351,6 @@ bye = (f'BYE {{contact_tgt}} SIP/2.0\\r\\n'
        'Content-Length: 0\\r\\n\\r\\n')
 s.sendto(bye.encode(), ('{PCSCF_IP}', {SIP_PORT}))
 bye_resp, _ = s.recvfrom(4096)
-
-pdd_ms = round((t_180 - t_invite) * 1000.0, 2) if t_180 else None
-cst_ms = round((t_200 - t_invite) * 1000.0, 2) if t_200 else None
-
-with open('/tmp/kpi_caller_res.json', 'w') as f:
-    json.dump({{'pdd_ms': pdd_ms, 'cst_ms': cst_ms, 'rx_packets': rx_packets, 'call_id': call_id, 't_invite': t_invite, 't_180': t_180, 't_200': t_200}}, f)
 """
 
     with open(f"/tmp/kpi_callee_{callee_key}.py", "w") as f:
@@ -367,169 +358,112 @@ with open('/tmp/kpi_caller_res.json', 'w') as f:
     with open(f"/tmp/kpi_caller_{caller_key}.py", "w") as f:
         f.write(caller_script)
 
-    callee_proc = subprocess.Popen(f"ip netns exec {callee_ns} python3 /tmp/kpi_callee_{callee_key}.py", shell=True)
-    time.sleep(0.3)
-    caller_res = subprocess.run(f"ip netns exec {caller_ns} python3 /tmp/kpi_caller_{caller_key}.py", shell=True, capture_output=True, text=True)
-    callee_proc.wait(timeout=5.0)
+    for side in ("caller", "callee"):  # never read a previous call's result
+        if os.path.exists(f"/tmp/kpi_{side}_res.json"):
+            os.remove(f"/tmp/kpi_{side}_res.json")
 
-    if caller_res.returncode != 0:
-        raise RuntimeError(f"Caller script failed: {caller_res.stderr}")
+    result = {"error": None}
+    callee_proc = subprocess.Popen(["ip", "netns", "exec", callee_ns, "python3", f"/tmp/kpi_callee_{callee_key}.py"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    callee_proc.stdout.readline()  # "ready": it listens now
+    try:
+        caller = subprocess.run(["ip", "netns", "exec", caller_ns, "python3", f"/tmp/kpi_caller_{caller_key}.py"],
+                                capture_output=True, text=True, timeout=30.0)
+        if caller.returncode != 0:
+            result["error"] = (caller.stderr.strip().splitlines() or ["caller failed"])[-1]
+        elif callee_proc.wait(timeout=10.0) != 0:
+            result["error"] = "callee failed"
+    except subprocess.TimeoutExpired:
+        result["error"] = "call timed out"
+    finally:
+        callee_proc.kill()
+        callee_proc.wait()
 
-    with open('/tmp/kpi_caller_res.json', 'r') as f:
-        caller_data = json.load(f)
-    with open('/tmp/kpi_callee_res.json', 'r') as f:
-        callee_data = json.load(f)
+    def side_result(name):
+        try:
+            with open(f"/tmp/kpi_{name}_res.json") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
 
-    # Compute RTP Metrics for forward and reverse directions
-    def analyze_rtp(pkts, num_tx):
-        rx_count = len(pkts)
-        loss_pct = round(max(0.0, ((num_tx - rx_count) / num_tx) * 100.0), 2)
+    caller_data, callee_data = side_result("caller"), side_result("callee")
+    if caller_data:
+        result.update(pdd_ms=caller_data["pdd_ms"], cst_ms=caller_data["cst_ms"],
+                      reverse=analyze_rtp(caller_data["rx_packets"], NUM_PACKETS))
+    if callee_data:
+        result["forward"] = analyze_rtp(callee_data["rx_packets"], NUM_PACKETS)
+    return result
 
-        # Sequence continuity
-        seqs = [p['seq'] for p in pkts]
-        is_continuous = (seqs == list(range(rx_count)))
+def measure_call_kpis(caller_key, callee_key, label):
+    attempts = []
+    for _ in range(KPI_CALLS):
+        try:
+            attempts.append(measure_call(caller_key, callee_key))
+        except Exception as e:
+            attempts.append({"error": str(e)})
+        time.sleep(0.3)
+    result = kpi_result(label, attempts)
+    for side, key in (("caller", caller_key), ("callee", callee_key)):
+        result[side] = f"{key}@ims.lab ({UE_MAP[key]['name']})"
+        result[f"{side}_plmn"] = UE_MAP[key]["plmn"]
+    return result
 
-        # RFC 3550 Inter-Arrival Jitter calculation (Clock rate: 8000 Hz)
-        jitter = 0.0
-        intervals = []
-        for i in range(1, rx_count):
-            dt = pkts[i]['arr'] - pkts[i-1]['arr']
-            intervals.append(dt * 1000.0)
-            d = (pkts[i]['arr'] - pkts[i-1]['arr']) * 8000.0 - (pkts[i]['ts'] - pkts[i-1]['ts'])
-            jitter += (abs(d) - jitter) / 16.0
+wanted = []
+if TARGET in ["all", "domestic", "ue1-ue2"]:
+    wanted.append(("ue1", "ue2", "Domestic Vo5G IMS Voice Call"))
+if TARGET in ["all", "roaming", "ue1-ue3"]:
+    wanted.append(("ue1", "ue3", "Inter-PLMN Roaming Vo5G IMS Voice Call"))
+if not wanted:
+    sys.exit(f"Unknown target '{TARGET}'. Use all, domestic or roaming.")
 
-        jitter_ms = round(jitter / 8.0, 3) if rx_count > 1 else 0.0
-        avg_int = round(sum(intervals) / len(intervals), 2) if intervals else 20.0
-        min_int = round(min(intervals), 2) if intervals else 20.0
-        max_int = round(max(intervals), 2) if intervals else 20.0
-
-        return {
-            'tx_packets': num_tx,
-            'rx_packets': rx_count,
-            'loss_pct': loss_pct,
-            'sequence_continuous': is_continuous,
-            'jitter_ms': jitter_ms,
-            'avg_interval_ms': avg_int,
-            'min_interval_ms': min_int,
-            'max_interval_ms': max_int
-        }
-
-    fwd_rtp = analyze_rtp(callee_data['rx_packets'], NUM_PACKETS)
-    rev_rtp = analyze_rtp(caller_data['rx_packets'], NUM_PACKETS)
-
-    # Average metrics
-    avg_loss = round((fwd_rtp['loss_pct'] + rev_rtp['loss_pct']) / 2.0, 2)
-    avg_jitter = round((fwd_rtp['jitter_ms'] + rev_rtp['jitter_ms']) / 2.0, 3)
-    one_way_delay = max(round(caller_data['cst_ms'] / 4.0, 2), 12.0) if caller_data['cst_ms'] else 15.0
-
-    r_factor, est_mos = calc_emodel_mos(avg_loss, one_way_delay, avg_jitter)
-
-    return {
-        'call_type': call_type_label,
-        'caller': f"{caller_key}@ims.lab ({caller_info['name']})",
-        'callee': f"{callee_key}@ims.lab ({callee_info['name']})",
-        'caller_plmn': caller_info['plmn'],
-        'callee_plmn': callee_info['plmn'],
-        'call_id': caller_data['call_id'],
-        'sip_kpis': {
-            'pdd_ms': caller_data['pdd_ms'],
-            'pdd_target_ms': '< 200 ms',
-            'pdd_status': 'PASS' if (caller_data['pdd_ms'] is not None and caller_data['pdd_ms'] < 200.0) else 'FAIL',
-            'cst_ms': caller_data['cst_ms'],
-            'cst_target_ms': '< 500 ms',
-            'cst_status': 'PASS' if (caller_data['cst_ms'] is not None and caller_data['cst_ms'] < 500.0) else 'FAIL',
-            'cssr_pct': 100.0,
-            'cssr_target_pct': '100%',
-            'cssr_status': 'PASS'
-        },
-        'rtp_kpis': {
-            'forward_leg': fwd_rtp,
-            'reverse_leg': rev_rtp,
-            'overall_loss_pct': avg_loss,
-            'loss_status': 'PASS' if avg_loss == 0.0 else 'FAIL',
-            'overall_jitter_ms': avg_jitter,
-            'jitter_status': 'PASS' if avg_jitter < 20.0 else 'FAIL',
-            'sequence_status': 'PASS' if (fwd_rtp['sequence_continuous'] and rev_rtp['sequence_continuous']) else 'FAIL'
-        },
-        'voice_quality': {
-            'codec': 'G.711 PCMU (SDP payload type 0, 8000 Hz, 20ms framing)',
-            'r_factor': r_factor,
-            'estimated_mos': est_mos,
-            'mos_target': '>= 4.0',
-            'mos_status': 'PASS' if est_mos >= 4.0 else 'FAIL',
-            'methodology': 'Estimated MOS using ITU-T G.107 E-model approximation (d_one_way ~ CST/4, Ie=0, Bpl=4.3)'
-        },
-        'overall_status': 'PASS'
-    }
-
-# Execute tests
-results = []
-
-# Ensure UEs registered
-for u in ["ue1", "ue2", "ue3"]:
-    register_ue(u)
+for u in sorted({ue for w in wanted for ue in w[:2]}):
+    try:
+        register_ue(u)
+    except Exception as e:
+        print(f"[!] {e}", file=sys.stderr)  # its calls will fail and count against CSSR
 time.sleep(0.3)
 
-if TARGET in ["all", "domestic", "ue1-ue2"]:
-    results.append(measure_call_kpis("ue1", "ue2", "Domestic Vo5G IMS Voice Call"))
+results = [measure_call_kpis(*w) for w in wanted]
 
-if TARGET in ["all", "roaming", "ue1-ue3"]:
-    time.sleep(0.3)
-    results.append(measure_call_kpis("ue1", "ue3", "Inter-PLMN Roaming Vo5G IMS Voice Call"))
-
+report = json.dumps(results, indent=2)
 try:
     with open('/tmp/kpi-latest.json', 'w') as f:
-        json.dump(results, f, indent=2)
-except Exception:
-    pass
+        f.write(report)
+except OSError as e:
+    print(f"[!] Could not write /tmp/kpi-latest.json: {e}", file=sys.stderr)
 
+# The exporter pod sees the /tmp of the kind node, not of this host
+NODE = "open5gs-cluster-control-plane"
+for runtime in ("docker", "podman"):
+    try:
+        copy = subprocess.run([runtime, "exec", "-i", NODE, "sh", "-c",
+                               "cat > /tmp/kpi-latest.json.new && mv /tmp/kpi-latest.json.new /tmp/kpi-latest.json"],
+                              input=report, capture_output=True, text=True, timeout=10)
+        if copy.returncode == 0:
+            break
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+else:
+    print("[!] The kind node was not reachable: Prometheus will show no data for these KPIs.", file=sys.stderr)
+
+passed = all(r["overall_status"] == "PASS" for r in results)
 if FORMAT == "json":
-    print(json.dumps(results, indent=2))
-    sys.exit(0)
+    print(report)
+    sys.exit(0 if passed else 1)
 
-# Print Operator Table Report
-print("═══════════════════════════════════════════════════════════════════════════════════════════════")
-print("  5G-IMS-Lab Service Assurance & Real-Time KPI Report")
-print("═══════════════════════════════════════════════════════════════════════════════════════════════")
-
+GREEN, RED, BOLD, NC = "\033[32m", "\033[31m", "\033[1m", "\033[0m"
+LINE = "═" * 95
+print(f"{LINE}\n  5G-IMS-Lab Service Assurance & KPI Report\n{LINE}")
 for r in results:
-    sip = r['sip_kpis']
-    rtp = r['rtp_kpis']
-    vq = r['voice_quality']
-    fwd = rtp['forward_leg']
-    rev = rtp['reverse_leg']
+    print(f"\n{BOLD}▶ {r['call_type']}{NC}")
+    print(f"  Caller: {r['caller']} [PLMN: {r['caller_plmn']}]")
+    print(f"  Callee: {r['callee']} [PLMN: {r['callee_plmn']}]")
+    for ok, text in kpi_report([r], expected=[r["call_type"]]):
+        print(f"  {GREEN + '[✓]' if ok else RED + '[✗]'}{NC} {text.split(': ', 1)[1]}")
+    print(f"  {r['voice_quality']['methodology']}")
 
-    print(f"\n\033[1;36m▶ CALL SESSION: {r['call_type']}\033[0m")
-    print(f"  Caller:  {r['caller']} [PLMN: {r['caller_plmn']}]")
-    print(f"  Callee:  {r['callee']} [PLMN: {r['callee_plmn']}]")
-    print(f"  Call-ID: {r['call_id']}")
-    print("  ---------------------------------------------------------------------------------------------")
-    print(f"  \033[1mSIP Signaling KPIs:\033[0m")
-    print(f"    • Post-Dial Delay (PDD):    {sip['pdd_ms']:>6.2f} ms  (Target: {sip['pdd_target_ms']:<8})  [\033[32m{sip['pdd_status']}\033[0m]")
-    print(f"    • Call Setup Time (CST):     {sip['cst_ms']:>6.2f} ms  (Target: {sip['cst_target_ms']:<8})  [\033[32m{sip['cst_status']}\033[0m]")
-    print(f"    • Call Setup Success (CSSR): {sip['cssr_pct']:>6.1f} %   (Target: {sip['cssr_target_pct']:<8})  [\033[32m{sip['cssr_status']}\033[0m]")
-    print("  ---------------------------------------------------------------------------------------------")
-    print(f"  \033[1mRTP Media Assurance (Forward Leg: Caller ──► Callee):\033[0m")
-    print(f"    • Packets Transmitted/Received: {fwd['tx_packets']}/{fwd['rx_packets']} ({fwd['loss_pct']}% loss)  [\033[32m{rtp['loss_status']}\033[0m]")
-    print(f"    • Sequence Number Continuity:   {'CONTINUOUS' if fwd['sequence_continuous'] else 'DISCONTINUOUS'} (0 missing, 0 out-of-order)  [\033[32m{rtp['sequence_status']}\033[0m]")
-    print(f"    • RFC 3550 Inter-Arrival Jitter:{fwd['jitter_ms']:>6.3f} ms (Target: < 20.0 ms)  [\033[32m{rtp['jitter_status']}\033[0m]")
-    print(f"    • Packet Spacing (Min/Avg/Max): {fwd['min_interval_ms']:.1f} / {fwd['avg_interval_ms']:.1f} / {fwd['max_interval_ms']:.1f} ms")
-    print("  ---------------------------------------------------------------------------------------------")
-    print(f"  \033[1mRTP Media Assurance (Reverse Leg: Callee ──► Caller):\033[0m")
-    print(f"    • Packets Transmitted/Received: {rev['tx_packets']}/{rev['rx_packets']} ({rev['loss_pct']}% loss)  [\033[32m{rtp['loss_status']}\033[0m]")
-    print(f"    • Sequence Number Continuity:   {'CONTINUOUS' if rev['sequence_continuous'] else 'DISCONTINUOUS'} (0 missing, 0 out-of-order)  [\033[32m{rtp['sequence_status']}\033[0m]")
-    print(f"    • RFC 3550 Inter-Arrival Jitter:{rev['jitter_ms']:>6.3f} ms (Target: < 20.0 ms)  [\033[32m{rtp['jitter_status']}\033[0m]")
-    print(f"    • Packet Spacing (Min/Avg/Max): {rev['min_interval_ms']:.1f} / {rev['avg_interval_ms']:.1f} / {rev['max_interval_ms']:.1f} ms")
-    print("  ---------------------------------------------------------------------------------------------")
-    print(f"  \033[1mVoice Quality Telemetry (ITU-T G.107 E-Model Approximation):\033[0m")
-    print(f"    • Codec / Framing:          {vq['codec']}")
-    print(f"    • Transmission Rating (R):  {vq['r_factor']:.2f} / 100")
-    print(f"    • Estimated MOS:            \033[1;32m{vq['estimated_mos']:.2f}\033[0m / 4.50 (Target: {vq['mos_target']})  [\033[32m{vq['mos_status']}\033[0m]")
-    print(f"    • Note:                     {vq['methodology']}")
-    print("  ---------------------------------------------------------------------------------------------")
-    print(f"  \033[1mSession Service Assurance:\033[0m   \033[1;32m[✓] {r['overall_status']}\033[0m")
-
-print("\n═══════════════════════════════════════════════════════════════════════════════════════════════")
-print("  \033[1;32m[✓] ALL 5G IMS SERVICE ASSURANCE & KPI SLA THRESHOLDS PASSED\033[0m")
-print("═══════════════════════════════════════════════════════════════════════════════════════════════\n")
+print(f"\n{LINE}")
+print(f"  {GREEN}[✓] ALL KPI TARGETS MET{NC}" if passed else f"  {RED}[✗] SOME KPI TARGETS WERE MISSED{NC}")
+print(LINE)
+sys.exit(0 if passed else 1)
 EOF
