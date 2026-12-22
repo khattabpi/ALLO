@@ -63,6 +63,7 @@ probe() {
     wait $(jobs -p | tail -n +5)
 }
 probe before
+iptables -t mangle -N ALLO-UE-NODE   # what a run that was killed too early leaves behind
 bash "$1"
 bash "$1"   # a restarted UPF runs it again
 probe after
