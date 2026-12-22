@@ -133,31 +133,59 @@ crash_worker() ->
 %%====================================================================
 
 init(_Opts) ->
-    State = init_seed_state(),
-    logger:info("[charging_server] OTP Charging Server started successfully (PID: ~p)", [self()]),
-    {ok, State}.
+    case load_ledger(init_seed_state()) of
+        {ok, State} ->
+            log_started(),
+            {ok, State};
+        {error, Reason} ->
+            %% Never fall back to seed balances over an unreadable ledger
+            logger:error("[charging_server] Refusing to start: ledger ~s: ~0P", [ledger_file(), Reason, 10]),
+            {stop, {ledger_unreadable, Reason}}
+    end.
 
-handle_call({get_balance, AccountId}, _From, State) ->
+log_started() ->
+    logger:info("[charging_server] OTP Charging Server started successfully (PID: ~p, ledger: ~s)",
+                [self(), case ledger_file() of false -> "memory only"; F -> F end]).
+
+%% An exception raised while handling one malformed request must not terminate
+%% the process: without a ledger file a restart would re-seed every account.
+%% Failed requests are logged and answered with an error instead. A changed
+%% ledger is written to disk before the caller is answered; if that fails the
+%% change is dropped and the caller gets an error.
+handle_call(Request, From, State) ->
+    try
+        {reply, Reply, NewState} = dispatch_call(Request, From, State),
+        ok = save_ledger(State, NewState),
+        {reply, Reply, NewState}
+    catch
+        Class:Reason:Stacktrace ->
+            %% Depth-limited so the log line never dumps the whole ledger state.
+            logger:error("[charging_server] Request ~0P failed with ~p:~0P; ledger state preserved~n~0P",
+                         [Request, 20, Class, Reason, 20, Stacktrace, 12]),
+            {reply, {error, internal_error}, State}
+    end.
+
+dispatch_call({get_balance, AccountId}, _From, State) ->
     {Reply, NewState} = do_get_balance(AccountId, State),
     {reply, Reply, inc_op(<<"balance_inquiry">>, NewState)};
 
-handle_call({quote_rate, AccountId, Dest, ServiceType, DNN, Units}, _From, State) ->
+dispatch_call({quote_rate, AccountId, Dest, ServiceType, DNN, Units}, _From, State) ->
     {Reply, NewState} = do_quote_rate(AccountId, Dest, ServiceType, DNN, Units, State),
     {reply, Reply, inc_op(<<"rating_quote">>, NewState)};
 
-handle_call({reserve, AccountId, SessionId, ServiceType, Amount}, _From, State) ->
+dispatch_call({reserve, AccountId, SessionId, ServiceType, Amount}, _From, State) ->
     {Reply, NewState} = do_reserve(AccountId, SessionId, ServiceType, Amount, State),
     {reply, Reply, inc_op(<<"reservation_hold">>, NewState)};
 
-handle_call({consume, AccountId, SessionId, ActualCharge}, _From, State) ->
+dispatch_call({consume, AccountId, SessionId, ActualCharge}, _From, State) ->
     {Reply, NewState} = do_consume(AccountId, SessionId, ActualCharge, State),
     {reply, Reply, inc_op(<<"reservation_consume">>, NewState)};
 
-handle_call({refund, AccountId, SessionId}, _From, State) ->
+dispatch_call({refund, AccountId, SessionId}, _From, State) ->
     {Reply, NewState} = do_refund(AccountId, SessionId, State),
     {reply, Reply, inc_op(<<"reservation_refund">>, NewState)};
 
-handle_call({charge_event, AccountId, SessionId, Dest, ServiceType, DNN, Units}, _From, State) ->
+dispatch_call({charge_event, AccountId, SessionId, Dest, ServiceType, DNN, Units}, _From, State) ->
     CallMap = #{
         <<"account_id">> => AccountId,
         <<"session_id">> => SessionId,
@@ -169,44 +197,46 @@ handle_call({charge_event, AccountId, SessionId, Dest, ServiceType, DNN, Units},
     {Reply, NewState} = do_charge_call(CallMap, State),
     {reply, Reply, inc_op(<<"call_charged">>, NewState)};
 
-handle_call({charge_call, CallMap}, _From, State) ->
+dispatch_call({charge_call, CallMap}, _From, State) ->
     {Reply, NewState} = do_charge_call(CallMap, State),
     {reply, Reply, inc_op(<<"call_charged">>, NewState)};
 
-handle_call({topup, AccountId, Amount, Description}, _From, State) ->
+dispatch_call({topup, AccountId, Amount, Description}, _From, State) ->
     {Reply, NewState} = do_topup(AccountId, Amount, Description, undefined, State),
     {reply, Reply, inc_op(<<"account_topup">>, NewState)};
 
-handle_call({topup, AccountId, Amount, Description, ReferenceId}, _From, State) ->
+dispatch_call({topup, AccountId, Amount, Description, ReferenceId}, _From, State) ->
     {Reply, NewState} = do_topup(AccountId, Amount, Description, ReferenceId, State),
     {reply, Reply, inc_op(<<"account_topup">>, NewState)};
 
-handle_call({get_transactions, AccountId}, _From, State) ->
+dispatch_call({get_transactions, AccountId}, _From, State) ->
     Reply = do_get_transactions(AccountId, State),
     {reply, Reply, inc_op(<<"transactions_query">>, State)};
 
-handle_call(get_all_accounts, _From, State) ->
+dispatch_call(get_all_accounts, _From, State) ->
     AccountsList = [account_to_map(A) || A <- maps:values(State#state.accounts)],
     {reply, {ok, AccountsList}, State};
 
-handle_call(get_all_tariffs, _From, State) ->
+dispatch_call(get_all_tariffs, _From, State) ->
     TariffsList = [tariff_to_map(T) || T <- State#state.tariffs],
     {reply, {ok, TariffsList}, State};
 
-handle_call(reconcile, _From, State) ->
+dispatch_call(reconcile, _From, State) ->
     AccountsList = maps:values(State#state.accounts),
     Reply = charging_reconcile:audit(AccountsList, State#state.transactions),
     {reply, Reply, inc_op(<<"reconciliation">>, State)};
 
-handle_call(get_metrics, _From, State) ->
+dispatch_call(get_metrics, _From, State) ->
     Reply = do_get_metrics(State),
     {reply, {ok, Reply}, State};
 
-handle_call(reset_state, _From, _State) ->
-    NewState = init_seed_state(),
-    {reply, ok, NewState};
+dispatch_call(reset_state, _From, State) ->
+    case ledger_file() of
+        false -> {reply, ok, init_seed_state()};
+        _ -> {reply, {error, persistent_ledger}, State}
+    end;
 
-handle_call(_Request, _From, State) ->
+dispatch_call(_Request, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
 handle_cast(crash_worker, _State) ->
@@ -225,6 +255,54 @@ terminate(Reason, _State) ->
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
+
+%%====================================================================
+%% Ledger Persistence (CHARGING_LEDGER_FILE; unset = memory only)
+%%====================================================================
+
+ledger_file() ->
+    case os:getenv("CHARGING_LEDGER_FILE") of
+        "" -> false;
+        Value -> Value
+    end.
+
+load_ledger(Seed) ->
+    case ledger_file() of
+        false -> {ok, Seed};
+        File ->
+            case file:read_file(File) of
+                {error, enoent} -> {ok, Seed};
+                {error, Reason} -> {error, Reason};
+                {ok, Bin} ->
+                    try binary_to_term(Bin) of
+                        {charging_ledger, 1, Crc, Data} when is_binary(Data) ->
+                            Crc = erlang:crc32(Data),
+                            {Accounts, Reservations, Transactions} = binary_to_term(Data),
+                            {ok, Seed#state{accounts = Accounts, reservations = Reservations,
+                                            transactions = Transactions}};
+                        _ -> {error, unknown_format}
+                    catch
+                        _:_ -> {error, corrupt}
+                    end
+            end
+    end.
+
+save_ledger(Old, New) ->
+    Ledger = {New#state.accounts, New#state.reservations, New#state.transactions},
+    Unchanged = Ledger =:= {Old#state.accounts, Old#state.reservations, Old#state.transactions},
+    case ledger_file() of
+        File when File =:= false; Unchanged -> ok;
+        File ->
+            Data = term_to_binary(Ledger),
+            Tmp = File ++ ".tmp",
+            ok = filelib:ensure_dir(File),
+            {ok, Fd} = file:open(Tmp, [write, raw, binary]),
+            ok = file:change_mode(Tmp, 8#600),
+            ok = file:write(Fd, term_to_binary({charging_ledger, 1, erlang:crc32(Data), Data})),
+            ok = file:sync(Fd),
+            ok = file:close(Fd),
+            file:rename(Tmp, File)
+    end.
 
 %%====================================================================
 %% Internal Business Logic Handlers
@@ -256,11 +334,13 @@ do_get_balance(AccountId, State) ->
             {{error, account_not_found}, State}
     end.
 
-do_quote_rate(AccountId, Dest, ServiceType, DNN, Units, State) ->
-    case resolve_account(AccountId, State) of
-        {error, not_found} ->
+do_quote_rate(AccountId, Dest, ServiceType, DNN, RawUnits, State) ->
+    case {resolve_account(AccountId, State), parse_units(RawUnits)} of
+        {{error, not_found}, _} ->
             {{error, account_not_found}, State};
-        {ok, Account} ->
+        {_, {error, Reason}} ->
+            {{error, Reason}, State};
+        {{ok, Account}, {ok, Units}} ->
             case charging_rating:rate_usage(Account, Dest, ServiceType, DNN, Units, State#state.tariffs) of
                 {ok, RatedEvent} ->
                     QuoteMap = #{
@@ -363,28 +443,92 @@ do_reserve(AccountId, SessionId, ServiceType, Amount, State) ->
     end.
 
 do_consume(_AccountId, SessionId, ActualCharge, State) ->
-    ChargeF = to_float(ActualCharge),
-    case ChargeF < 0.0 of
-        true ->
-            {{error, invalid_charge_amount}, State};
-        false ->
-            case maps:find(SessionId, State#state.reservations) of
-                error ->
-                    {{error, reservation_not_found}, State};
-                {ok, #reservation{status = <<"CONSUMED">>}} ->
-                    {{error, reservation_already_consumed}, State};
-                {ok, #reservation{status = <<"RELEASED">>}} ->
-                    {{error, reservation_already_released}, State};
-                {ok, #reservation{} = Res} ->
-                    AccId = Res#reservation.account_id,
-                    Account = maps:get(AccId, State#state.accounts),
-                    ReservedAmount = Res#reservation.reserved_amount,
+    %% A non-numeric charge must be rejected, not coerced to 0.0: coercion would
+    %% close the reservation as CONSUMED and refund the full hold for free.
+    case safe_to_float(ActualCharge) of
+        {ok, ChargeF} when ChargeF >= 0.0 ->
+            do_consume_valid(SessionId, ChargeF, State);
+        _ ->
+            {{error, invalid_charge_amount}, State}
+    end.
+
+do_consume_valid(SessionId, ChargeF, State) ->
+    case maps:find(SessionId, State#state.reservations) of
+        error ->
+            {{error, reservation_not_found}, State};
+        {ok, #reservation{status = <<"CONSUMED">>}} ->
+            {{error, reservation_already_consumed}, State};
+        {ok, #reservation{status = <<"RELEASED">>}} ->
+            {{error, reservation_already_released}, State};
+        {ok, #reservation{} = Res} ->
+            AccId = Res#reservation.account_id,
+            Account = maps:get(AccId, State#state.accounts),
+            ReservedAmount = Res#reservation.reserved_amount,
                     
-                    case ChargeF =< ReservedAmount of
+            case ChargeF =< ReservedAmount of
+                true ->
+                    Refund = round4(ReservedAmount - ChargeF),
+                    OldAvail = Account#account.balance_available,
+                    NewAvail = round4(OldAvail + Refund),
+                    NewRes   = round4(Account#account.balance_reserved - ReservedAmount),
+                    NewCons  = round4(Account#account.balance_consumed + ChargeF),
+
+                    UpdatedAccount = Account#account{
+                        balance_available = NewAvail,
+                        balance_reserved = NewRes,
+                        balance_consumed = NewCons,
+                        updated_at = current_iso8601()
+                    },
+
+                    UpdatedRes = Res#reservation{
+                        status = <<"CONSUMED">>,
+                        consumed_amount = ChargeF
+                    },
+
+                    TxId = generate_id(<<"tx-cons-">>),
+                    Tx = #transaction{
+                        id = TxId,
+                        account_id = AccId,
+                        transaction_type = <<"CHARGE">>,
+                        amount = -ChargeF,
+                        balance_before = OldAvail,
+                        balance_after = NewAvail,
+                        reference_type = <<"rated_usage">>,
+                        reference_id = SessionId,
+                        description = iolist_to_binary(io_lib:format("Consumed reservation: charge for voice (~4.4f LAB)", [ChargeF])),
+                        created_at = current_iso8601()
+                    },
+
+                    NewAccounts = maps:put(AccId, UpdatedAccount, State#state.accounts),
+                    NewReservations = maps:put(SessionId, UpdatedRes, State#state.reservations),
+                    NewTxs = [Tx | State#state.transactions],
+
+                    Result = #{
+                        <<"status">> => <<"CONSUMED">>,
+                        <<"account_id">> => AccId,
+                        <<"session_id">> => SessionId,
+                        <<"actual_charge">> => ChargeF,
+                        <<"refund_amount">> => Refund,
+                        <<"available_balance">> => NewAvail,
+                        <<"reserved_balance">> => NewRes,
+                        <<"consumed_balance">> => NewCons,
+                        <<"currency">> => UpdatedAccount#account.currency
+                    },
+                    NewState = State#state{
+                        accounts = NewAccounts,
+                        reservations = NewReservations,
+                        transactions = NewTxs
+                    },
+                    {{ok, Result}, NewState};
+                false ->
+                    %% Over-consumption
+                    ExtraNeeded = round4(ChargeF - ReservedAmount),
+                    case Account#account.balance_available < ExtraNeeded of
                         true ->
-                            Refund = round4(ReservedAmount - ChargeF),
+                            {{error, insufficient_balance}, State};
+                        false ->
                             OldAvail = Account#account.balance_available,
-                            NewAvail = round4(OldAvail + Refund),
+                            NewAvail = round4(OldAvail - ExtraNeeded),
                             NewRes   = round4(Account#account.balance_reserved - ReservedAmount),
                             NewCons  = round4(Account#account.balance_consumed + ChargeF),
 
@@ -423,7 +567,7 @@ do_consume(_AccountId, SessionId, ActualCharge, State) ->
                                 <<"account_id">> => AccId,
                                 <<"session_id">> => SessionId,
                                 <<"actual_charge">> => ChargeF,
-                                <<"refund_amount">> => Refund,
+                                <<"refund_amount">> => 0.0,
                                 <<"available_balance">> => NewAvail,
                                 <<"reserved_balance">> => NewRes,
                                 <<"consumed_balance">> => NewCons,
@@ -434,67 +578,7 @@ do_consume(_AccountId, SessionId, ActualCharge, State) ->
                                 reservations = NewReservations,
                                 transactions = NewTxs
                             },
-                            {{ok, Result}, NewState};
-                        false ->
-                            %% Over-consumption
-                            ExtraNeeded = round4(ChargeF - ReservedAmount),
-                            case Account#account.balance_available < ExtraNeeded of
-                                true ->
-                                    {{error, insufficient_balance}, State};
-                                false ->
-                                    OldAvail = Account#account.balance_available,
-                                    NewAvail = round4(OldAvail - ExtraNeeded),
-                                    NewRes   = round4(Account#account.balance_reserved - ReservedAmount),
-                                    NewCons  = round4(Account#account.balance_consumed + ChargeF),
-
-                                    UpdatedAccount = Account#account{
-                                        balance_available = NewAvail,
-                                        balance_reserved = NewRes,
-                                        balance_consumed = NewCons,
-                                        updated_at = current_iso8601()
-                                    },
-
-                                    UpdatedRes = Res#reservation{
-                                        status = <<"CONSUMED">>,
-                                        consumed_amount = ChargeF
-                                    },
-
-                                    TxId = generate_id(<<"tx-cons-">>),
-                                    Tx = #transaction{
-                                        id = TxId,
-                                        account_id = AccId,
-                                        transaction_type = <<"CHARGE">>,
-                                        amount = -ChargeF,
-                                        balance_before = OldAvail,
-                                        balance_after = NewAvail,
-                                        reference_type = <<"rated_usage">>,
-                                        reference_id = SessionId,
-                                        description = iolist_to_binary(io_lib:format("Consumed reservation: charge for voice (~4.4f LAB)", [ChargeF])),
-                                        created_at = current_iso8601()
-                                    },
-
-                                    NewAccounts = maps:put(AccId, UpdatedAccount, State#state.accounts),
-                                    NewReservations = maps:put(SessionId, UpdatedRes, State#state.reservations),
-                                    NewTxs = [Tx | State#state.transactions],
-
-                                    Result = #{
-                                        <<"status">> => <<"CONSUMED">>,
-                                        <<"account_id">> => AccId,
-                                        <<"session_id">> => SessionId,
-                                        <<"actual_charge">> => ChargeF,
-                                        <<"refund_amount">> => 0.0,
-                                        <<"available_balance">> => NewAvail,
-                                        <<"reserved_balance">> => NewRes,
-                                        <<"consumed_balance">> => NewCons,
-                                        <<"currency">> => UpdatedAccount#account.currency
-                                    },
-                                    NewState = State#state{
-                                        accounts = NewAccounts,
-                                        reservations = NewReservations,
-                                        transactions = NewTxs
-                                    },
-                                    {{ok, Result}, NewState}
-                            end
+                            {{ok, Result}, NewState}
                     end
             end
     end.
@@ -560,138 +644,160 @@ do_refund(_AccountId, SessionId, State) ->
     end.
 
 do_charge_call(CallMap, State) when is_map(CallMap) ->
-    SessionId = maps:get(<<"session_id">>, CallMap, maps:get(<<"call_id">>, CallMap, undefined)),
-    Caller = maps:get(<<"caller">>, CallMap, <<>>),
-    Callee = maps:get(<<"callee">>, CallMap, <<>>),
-    case SessionId of
-        undefined ->
+    RawSession = first_present([<<"session_id">>, <<"call_id">>], CallMap),
+    case {normalize_session_id(RawSession),
+          optional_binary(maps:get(<<"caller">>, CallMap, <<>>)),
+          optional_binary(maps:get(<<"callee">>, CallMap, <<>>))} of
+        {missing, _, _} ->
             {{error, missing_session_id}, State};
-        _ ->
-            %% Step 1: Idempotency check against existing transactions
-            case lists:any(fun(T) -> 
-                    T#transaction.reference_id =:= SessionId andalso 
-                    T#transaction.transaction_type =:= <<"CHARGE">> 
-                 end, State#state.transactions) of
-                true ->
-                    %% Already charged - find account and existing tx info
-                    AccQuery = maps:get(<<"account_id">>, CallMap, undefined),
-                    {ok, Account} = case AccQuery of
-                        undefined ->
-                            resolve_call_account(Caller, Callee, State);
-                        _ ->
-                            resolve_account(AccQuery, State)
-                    end,
-                    ExistingResult = #{
-                        <<"status">> => <<"EXISTING">>,
-                        <<"message">> => <<"Call already charged (idempotent)">>,
-                        <<"session_id">> => SessionId,
-                        <<"account_id">> => Account#account.id,
-                        <<"available_balance">> => Account#account.balance_available,
-                        <<"consumed_balance">> => Account#account.balance_consumed,
-                        <<"currency">> => Account#account.currency
-                    },
-                    {{ok, ExistingResult}, State};
-                false ->
-                    %% Step 2: Resolve account
-                    AccQuery = maps:get(<<"account_id">>, CallMap, undefined),
-                    AccResult = case AccQuery of
-                        undefined ->
-                            resolve_call_account(Caller, Callee, State);
-                        _ ->
-                            resolve_account(AccQuery, State)
-                    end,
-                    case AccResult of
-                        {error, not_found} ->
-                            {{error, account_not_found}, State};
-                        {ok, Account} ->
-                            DestHint = maps:get(<<"destination">>, CallMap, undefined),
-                            ServiceType = maps:get(<<"service_type">>, CallMap, <<"voice">>),
-                            DNN = maps:get(<<"dnn">>, CallMap, <<"ims">>),
-                            Units = to_float(maps:get(<<"duration">>, CallMap, 
-                                     maps:get(<<"duration_seconds">>, CallMap, 
-                                     maps:get(<<"units">>, CallMap, 10.0)))),
-
-                            %% Step 3: Classify destination & Rate usage
-                            Dest = case DestHint of
-                                undefined -> 
-                                    case Account#account.serving_plmn =/= undefined andalso 
-                                         Account#account.serving_plmn =/= Account#account.plmn of
-                                        true -> <<"roaming_vplmn">>;
-                                        false ->
-                                            case binary:match(Callee, [<<"ue3">>, <<"21890">>]) of
-                                                nomatch -> <<"domestic">>;
-                                                _ -> <<"roaming_vplmn">>
-                                            end
-                                    end;
-                                CustomDest -> CustomDest
-                            end,
-
-                            case charging_rating:rate_usage(Account, Dest, ServiceType, DNN, Units, State#state.tariffs) of
-                                {error, Reason} ->
-                                    {{error, Reason}, State};
-                                {ok, #rated_event{} = Rated} ->
-                                    ChargeF = Rated#rated_event.total_charge,
-                                    OldAvail = Account#account.balance_available,
-                                    
-                                    %% Step 4: Non-negative balance guard
-                                    case OldAvail < ChargeF of
-                                        true ->
-                                            {{error, insufficient_balance}, State};
-                                        false ->
-                                            %% Step 5: Debit Available, Credit Consumed, Add Tx
-                                            NewAvail = round4(OldAvail - ChargeF),
-                                            NewCons = round4(Account#account.balance_consumed + ChargeF),
-
-                                            UpdatedAccount = Account#account{
-                                                balance_available = NewAvail,
-                                                balance_consumed = NewCons,
-                                                updated_at = current_iso8601()
-                                            },
-
-                                            TxId = generate_id(<<"tx-call-">>),
-                                            Tx = #transaction{
-                                                id = TxId,
-                                                account_id = UpdatedAccount#account.id,
-                                                transaction_type = <<"CHARGE">>,
-                                                amount = -ChargeF,
-                                                balance_before = OldAvail,
-                                                balance_after = NewAvail,
-                                                reference_type = <<"rated_call">>,
-                                                reference_id = SessionId,
-                                                description = Rated#rated_event.explanation,
-                                                created_at = current_iso8601()
-                                            },
-
-                                            NewAccounts = maps:put(UpdatedAccount#account.id, UpdatedAccount, State#state.accounts),
-                                            NewTxs = [Tx | State#state.transactions],
-
-                                            Result = #{
-                                                <<"status">> => <<"CHARGED">>,
-                                                <<"transaction_id">> => TxId,
-                                                <<"account_id">> => UpdatedAccount#account.id,
-                                                <<"session_id">> => SessionId,
-                                                <<"tariff_id">> => Rated#rated_event.tariff_id,
-                                                <<"destination_type">> => Dest,
-                                                <<"service_type">> => ServiceType,
-                                                <<"duration">> => Units,
-                                                <<"billable_units">> => Rated#rated_event.billable_units,
-                                                <<"setup_charge">> => Rated#rated_event.setup_charge,
-                                                <<"usage_charge">> => Rated#rated_event.usage_charge,
-                                                <<"total_charge">> => ChargeF,
-                                                <<"available_balance">> => NewAvail,
-                                                <<"consumed_balance">> => NewCons,
-                                                <<"currency">> => UpdatedAccount#account.currency,
-                                                <<"explanation">> => Rated#rated_event.explanation
-                                            },
-                                            NewState = State#state{
-                                                accounts = NewAccounts,
-                                                transactions = NewTxs
-                                            },
-                                            {{ok, Result}, NewState}
-                                    end
-                            end
-                    end
+        {invalid, _, _} ->
+            {{error, invalid_session_id}, State};
+        {_, invalid, _} ->
+            {{error, invalid_caller}, State};
+        {_, _, invalid} ->
+            {{error, invalid_callee}, State};
+        {{ok, SessionId}, {ok, Caller}, {ok, Callee}} ->
+            %% Step 1: Idempotency check against existing transactions. A replay is
+            %% answered from the original CHARGE entry, so it never depends on the
+            %% replayed request resolving to the same (or any) account.
+            case find_charge_transaction(SessionId, State) of
+                {ok, PrevTx} ->
+                    {{ok, existing_charge_result(SessionId, PrevTx, State)}, State};
+                none ->
+                    charge_new_call(SessionId, Caller, Callee, CallMap, State)
             end
+    end.
+
+charge_new_call(SessionId, Caller, Callee, CallMap, State) ->
+    %% Step 2: Resolve account and validate the usage quantity
+    AccResult = case maps:get(<<"account_id">>, CallMap, undefined) of
+        undefined -> resolve_call_account(Caller, Callee, State);
+        null -> resolve_call_account(Caller, Callee, State);
+        AccQuery -> resolve_account(AccQuery, State)
+    end,
+    case {AccResult, parse_units(first_present([<<"duration">>, <<"duration_seconds">>, <<"units">>], CallMap))} of
+        {{error, not_found}, _} ->
+            {{error, account_not_found}, State};
+        {_, {error, Reason}} ->
+            {{error, Reason}, State};
+        {{ok, Account}, {ok, Units}} ->
+            DestHint = maps:get(<<"destination">>, CallMap, undefined),
+            ServiceType = maps:get(<<"service_type">>, CallMap, <<"voice">>),
+            DNN = maps:get(<<"dnn">>, CallMap, <<"ims">>),
+
+            %% Step 3: Classify destination & Rate usage
+            Dest = case DestHint of
+                undefined ->
+                    case Account#account.serving_plmn =/= undefined andalso
+                         Account#account.serving_plmn =/= Account#account.plmn of
+                        true -> <<"roaming_vplmn">>;
+                        false ->
+                            case binary:match(Callee, [<<"ue3">>, <<"21890">>]) of
+                                nomatch -> <<"domestic">>;
+                                _ -> <<"roaming_vplmn">>
+                            end
+                    end;
+                CustomDest -> CustomDest
+            end,
+
+            case charging_rating:rate_usage(Account, Dest, ServiceType, DNN, Units, State#state.tariffs) of
+                {error, Reason} ->
+                    {{error, Reason}, State};
+                {ok, #rated_event{} = Rated} ->
+                    debit_rated_call(SessionId, Account, ServiceType, Units, Rated, State)
+            end
+    end.
+
+debit_rated_call(SessionId, Account, ServiceType, Units, Rated, State) ->
+    ChargeF = Rated#rated_event.total_charge,
+    OldAvail = Account#account.balance_available,
+
+    %% Step 4: Non-negative balance guard
+    case OldAvail < ChargeF of
+        true ->
+            {{error, insufficient_balance}, State};
+        false ->
+            %% Step 5: Debit Available, Credit Consumed, Add Tx
+            NewAvail = round4(OldAvail - ChargeF),
+            NewCons = round4(Account#account.balance_consumed + ChargeF),
+
+            UpdatedAccount = Account#account{
+                balance_available = NewAvail,
+                balance_consumed = NewCons,
+                updated_at = current_iso8601()
+            },
+
+            TxId = generate_id(<<"tx-call-">>),
+            Tx = #transaction{
+                id = TxId,
+                account_id = UpdatedAccount#account.id,
+                transaction_type = <<"CHARGE">>,
+                amount = -ChargeF,
+                balance_before = OldAvail,
+                balance_after = NewAvail,
+                reference_type = <<"rated_call">>,
+                reference_id = SessionId,
+                description = Rated#rated_event.explanation,
+                created_at = current_iso8601()
+            },
+
+            NewAccounts = maps:put(UpdatedAccount#account.id, UpdatedAccount, State#state.accounts),
+            NewTxs = [Tx | State#state.transactions],
+
+            Result = #{
+                <<"status">> => <<"CHARGED">>,
+                <<"transaction_id">> => TxId,
+                <<"account_id">> => UpdatedAccount#account.id,
+                <<"session_id">> => SessionId,
+                <<"tariff_id">> => Rated#rated_event.tariff_id,
+                %% Report the classification the tariff was actually selected with.
+                <<"destination_type">> => Rated#rated_event.destination_type,
+                <<"service_type">> => ServiceType,
+                <<"duration">> => Units,
+                <<"billable_units">> => Rated#rated_event.billable_units,
+                <<"setup_charge">> => Rated#rated_event.setup_charge,
+                <<"usage_charge">> => Rated#rated_event.usage_charge,
+                <<"total_charge">> => ChargeF,
+                <<"available_balance">> => NewAvail,
+                <<"consumed_balance">> => NewCons,
+                <<"currency">> => UpdatedAccount#account.currency,
+                <<"explanation">> => Rated#rated_event.explanation
+            },
+            NewState = State#state{
+                accounts = NewAccounts,
+                transactions = NewTxs
+            },
+            {{ok, Result}, NewState}
+    end.
+
+find_charge_transaction(SessionId, State) ->
+    case lists:search(fun(T) ->
+            T#transaction.reference_id =:= SessionId andalso
+            T#transaction.transaction_type =:= <<"CHARGE">>
+         end, State#state.transactions) of
+        {value, Tx} -> {ok, Tx};
+        false -> none
+    end.
+
+existing_charge_result(SessionId, #transaction{} = PrevTx, State) ->
+    AccId = PrevTx#transaction.account_id,
+    Base = #{
+        <<"status">> => <<"EXISTING">>,
+        <<"message">> => <<"Call already charged (idempotent)">>,
+        <<"session_id">> => SessionId,
+        <<"account_id">> => AccId,
+        <<"transaction_id">> => PrevTx#transaction.id,
+        <<"total_charge">> => abs(PrevTx#transaction.amount)
+    },
+    case maps:find(AccId, State#state.accounts) of
+        {ok, Account} ->
+            Base#{
+                <<"available_balance">> => Account#account.balance_available,
+                <<"consumed_balance">> => Account#account.balance_consumed,
+                <<"currency">> => Account#account.currency
+            };
+        error ->
+            Base
     end.
 
 resolve_call_account(Caller, Callee, State) ->
@@ -884,6 +990,39 @@ transaction_to_map(#transaction{} = T) ->
         <<"created_at">> => T#transaction.created_at
     }.
 
+%% Returns the value of the first key that is present with a non-null value.
+first_present([], _Map) ->
+    undefined;
+first_present([Key | Rest], Map) ->
+    case maps:get(Key, Map, undefined) of
+        undefined -> first_present(Rest, Map);
+        null -> first_present(Rest, Map);
+        Value -> Value
+    end.
+
+%% Session / Call-ID used as the idempotency key; JSON numbers are accepted and
+%% normalised to binaries so the ledger only ever stores binary reference ids.
+normalize_session_id(undefined) -> missing;
+normalize_session_id(<<>>) -> missing;
+normalize_session_id(B) when is_binary(B) -> {ok, B};
+normalize_session_id(I) when is_integer(I) -> {ok, integer_to_binary(I)};
+normalize_session_id(_) -> invalid.
+
+optional_binary(B) when is_binary(B) -> {ok, B};
+optional_binary(null) -> {ok, <<>>};
+optional_binary(undefined) -> {ok, <<>>};
+optional_binary(_) -> invalid.
+
+%% Usage quantity (seconds or bytes). Missing, non-numeric, non-finite and
+%% negative values are rejected instead of being silently charged.
+parse_units(undefined) ->
+    {error, missing_duration};
+parse_units(Raw) ->
+    case safe_to_float(Raw) of
+        {ok, F} when F >= 0.0 -> {ok, F};
+        _ -> {error, invalid_units}
+    end.
+
 safe_to_positive_float(Val) ->
     case safe_to_float(Val) of
         {ok, F} when F > 0.0 ->
@@ -913,7 +1052,11 @@ safe_to_float(B) when is_binary(B) ->
             end
     end;
 safe_to_float(L) when is_list(L) ->
-    safe_to_float(list_to_binary(L));
+    %% JSON arrays also decode to lists; only character lists are numeric input.
+    case io_lib:printable_unicode_list(L) of
+        true -> safe_to_float(unicode:characters_to_binary(L));
+        false -> {error, invalid_type}
+    end;
 safe_to_float(_) ->
     {error, invalid_type}.
 
@@ -933,8 +1076,10 @@ round4(Float) ->
     round(Float * 10000.0) / 10000.0.
 
 generate_id(Prefix) ->
+    %% The start time keeps IDs unique across restarts of a persistent ledger
+    Boot = integer_to_binary(erlang:system_info(start_time) + erlang:time_offset(), 36),
     Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
-    <<Prefix/binary, Unique/binary>>.
+    <<Prefix/binary, Boot/binary, "-", Unique/binary>>.
 
 current_iso8601() ->
     {{Y, M, D}, {H, MM, S}} = calendar:universal_time(),

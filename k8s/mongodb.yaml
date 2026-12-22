@@ -1,3 +1,15 @@
+# Plain PVC, not volumeClaimTemplates: those cannot be added to an existing StatefulSet.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongodb-data
+  namespace: open5gs
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -32,6 +44,9 @@ spec:
           image: mongo:8.0
           ports:
             - containerPort: 27017
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
           resources:
             requests:
               memory: "256Mi"
@@ -39,3 +54,7 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mongodb-data

@@ -56,4 +56,17 @@ erl_crash.dump
 
 external/
 # Local Docker image archives and build artifacts
-artifacts/  
+artifacts/
+
+# ─── Generated documents, presentations & recordings ───────────
+# Produced locally (e.g. by generate_docs.py) and not part of the lab sources.
+/output/
+/*.docx
+*.webm
+presentation_script/
+
+# Lab backups (contain subscriber keys)
+/backups/
+
+# Erlang charging ledger
+/data/charging-erlang.ledger*

@@ -22,7 +22,10 @@ SERVER_SCRIPT="${GUI_DIR}/server.py"
 PID_FILE="/tmp/telecom-gui.pid"
 LOG_FILE="/tmp/telecom-gui.log"
 PORT="${GUI_PORT:-8088}"
-HOST="${GUI_HOST:-0.0.0.0}"
+# Loopback by default. Exposing the unauthenticated API needs both GUI_HOST (e.g. 0.0.0.0) and
+# GUI_ALLOW_REMOTE=1 (the server refuses a non-loopback bind otherwise); list the names clients use
+# in GUI_ALLOWED_HOSTS (e.g. "labhost:8088,192.168.1.20:8088").
+HOST="${GUI_HOST:-127.0.0.1}"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -71,6 +74,10 @@ start_gui() {
         echo -e "  ${BOLD}🔌 Erlang Charging:${NC} http://127.0.0.1:8085"
         echo -e "  ${BOLD}📊 Prometheus:${NC}      http://172.19.0.2:30090"
         echo -e "  ${BOLD}🎯 Alertmanager:${NC}    http://172.19.0.2:30093"
+        if [ "$(id -u)" -ne 0 ] && [ -z "${ALLO_SUDO_PASSWORD:-}" ] && ! sudo -n true 2>/dev/null; then
+            echo -e "  ${YELLOW}[!] Call and KPI actions need root: run the GUI as root, add a sudoers NOPASSWD rule"
+            echo -e "      for scripts/test-ims-call.sh and scripts/measure-kpis.sh, or export ALLO_SUDO_PASSWORD (see README).${NC}"
+        fi
     else
         echo -e "  ${RED}[✗] Failed to start GUI server. Log output:${NC}"
         cat "${LOG_FILE}"

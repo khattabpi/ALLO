@@ -203,9 +203,13 @@ fi
 
 echo -e "\n${CYAN}3. Interactive Action APIs & Simulation${NC}"
 
+# State-changing (POST) endpoints require the GUI's CSRF token header.
+CSRF_TOKEN=$(curl -s "${GUI_URL}/api/csrf-token" | jq -r '.csrf_token // empty' 2>/dev/null || echo "")
+
 # [GUI-16] Rating Quote Calculation
 QUOTE_RESP=$(curl -s -X POST "${GUI_URL}/api/actions/quote" \
     -H "Content-Type: application/json" \
+    -H "X-CSRF-Token: ${CSRF_TOKEN}" \
     -d '{"account_id":"acc-ue1","service_type":"voice","destination":"domestic","duration":60.0}')
 QUOTE_TARIFF=$(echo "${QUOTE_RESP}" | jq -r '.tariff_id' 2>/dev/null || echo "")
 QUOTE_CHARGE=$(echo "${QUOTE_RESP}" | jq -r '.total_charge // .estimated_total_charge' 2>/dev/null || echo "0")
@@ -217,7 +221,7 @@ else
 fi
 
 # [GUI-17] Trigger Reconciliation Action
-REC_ACTION_RESP=$(curl -s -X POST "${GUI_URL}/api/actions/reconcile")
+REC_ACTION_RESP=$(curl -s -X POST -H "X-CSRF-Token: ${CSRF_TOKEN}" "${GUI_URL}/api/actions/reconcile")
 if echo "${REC_ACTION_RESP}" | grep -q '"status": "PASS"'; then
     check_pass "[GUI-17] Live Reconciliation Action" "Triggered live financial ledger audit successfully"
 else

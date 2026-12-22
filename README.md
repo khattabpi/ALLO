@@ -212,9 +212,8 @@ sequenceDiagram
     UE1->>PCSCF: SIP INVITE with SDP offer
     PCSCF->>RTP: RTPEngine offer control
     RTP-->>PCSCF: SDP updated with media relay address
-    PCSCF->>ICSCF: Forward INVITE
-    ICSCF->>SCSCF: Route within IMS domain
-    SCSCF->>PCSCF: Resolve registered callee contact
+    PCSCF->>SCSCF: Forward originating INVITE
+    SCSCF->>PCSCF: Route to registered callee contact
     PCSCF->>UE2: SIP INVITE
     UE2-->>PCSCF: 180 Ringing
     PCSCF-->>UE1: 180 Ringing
@@ -235,12 +234,13 @@ sequenceDiagram
     UE2-->>PCSCF: 200 OK
     PCSCF-->>UE1: 200 OK
     SCSCF->>CDR: Persist completed dialog record
-    TEST->>CDR: Read completed CDR and prepare usage
-    TEST->>CHG: POST usage event to /v1/charging/events
+    TEST->>CHG: POST Call-ID and measured duration to /v1/charging/events
     CHG-->>TEST: Charging result
 ~~~
 
 A successful call exercises both the 5G user plane and IMS signaling. SIP between each UE and the P-CSCF travels over the UE's `ims` PDU session (gNodeB, N3 GTP-U, shared UPF), while SDP negotiation directs media through RTPEngine. The call and usage scripts collect signaling, media, and billing evidence from the active lab rather than from a generated dashboard fixture.
+
+Routing follows `k8s/ims/configmap.yaml`: REGISTER traverses P-CSCF → I-CSCF → S-CSCF, while the originating INVITE is sent by the P-CSCF directly to the S-CSCF (the I-CSCF is not on the call path). The call script charges the call on the charging API with the duration it measured itself; the S-CSCF CDR is rated separately by the offline engine (`scripts/rating-engine.py rate-cdrs`) into the Python SQLite ledger, which is a different store from the Erlang service's ledger.
 
 ## Billing and charging
 
@@ -269,7 +269,12 @@ flowchart LR
 
 Tariff selection uses service type, destination classification (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
 
-The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service initializes its own in-process state from configured defaults. Do not assume every endpoint uses the same persistence store.
+The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service keeps its own ledger file, seeded from configured defaults on first start. Do not assume every endpoint uses the same persistence store.
+
+- **Erlang ledger lifetime:** `run-erlang-charging.sh` stores balances, reservations and transactions in `data/charging-erlang.ledger` (`CHARGING_LEDGER_FILE`), written before each request is answered, so they survive restarts, crashes and `POST /v1/fault/simulate`. An unreadable ledger stops the service instead of re-seeding it. Without that variable the service is memory-only. Malformed requests return `400` (or `500 internal_error`) with the ledger intact.
+- **Seed data is defined twice:** `charging_storage.erl` (Erlang) and `configs/charging/accounts.yaml` (Python) must be kept in step when accounts, IMSIs, or MSISDNs change.
+- **Request contract:** `POST /v1/charging/events` requires a `session_id`/`call_id` and an explicit `duration`; a replayed Call-ID returns `"status": "EXISTING"` with the original transaction and is not debited again. Top-ups with the same `reference_id` are applied once. See [Erlang charging REST API](docs/charging/erlang-api.md#7-call-charging-events-validation--error-semantics).
+- **Python fallback:** `services/charging-server.py` serves the same routes from SQLite, serializes balance updates with `BEGIN IMMEDIATE` transactions, and reports `"service": "charging-python"` on `/health` so it is never mistaken for the Erlang service.
 
 This is an engineering and rating demonstration, **not** a 3GPP Online Charging System or 5G CHF implementation: Nchf charging integration is not present.
 
@@ -319,7 +324,16 @@ The metric families cover:
 
 Grafana dashboards and Prometheus alert rules are provisioned from Kubernetes ConfigMaps; Alertmanager is exposed separately for alert inspection.
 
-Telemetry sources are mixed and should be interpreted per metric. Pod readiness, Kamailio registrations/CDRs, RTPEngine probe/statistics, and UE/UPF interface counters are collected from runtime queries. Some fixed-topology gauges (including UE/PDU and N2/PFCP states), roaming indicators, charging account/reconciliation values, and QoE fallback values are supplied as scenario defaults or derived in exporter code; revenue is calculated from CDR totals and configured rates rather than read from the Erlang ledger. See the [exporter source](scripts/telecom-exporter.py) and [metrics source map](docs/observability/metrics-source-map.md) before treating a panel as a direct measurement.
+Telemetry sources are mixed and should be interpreted per metric:
+
+| Kind | Metrics |
+| --- | --- |
+| Measured at scrape time | Pod readiness/restarts; `open5gs_5gc_nf_status` (Open5GS deployment readiness — every NF reports `0` when the deployments cannot be listed); Kamailio registrations, dialogs, SIP methods and CDR counts/durations; P-CSCF SIP OPTIONS probe (falls back to deployment readiness); I-/S-CSCF pod readiness; RTPEngine NG ping/statistics; `ogstun` GTP-U byte counters |
+| Measured only where the exporter can see the host | N2 association state (UERANSIM gNB log in `/tmp`; otherwise the scenario value `1`); per-UE usage counters (host UE namespaces; otherwise `0`); QoE gauges (`/tmp/kpi-latest.json`; otherwise built-in baseline values such as MOS 4.40). In the default kind deployment none of these sources is visible, so the in-cluster exporter publishes the fallbacks. |
+| Fixed lab scenario values | Registered UEs, PDU sessions, PFCP N4 state, roaming attachment / LBO / success rate, charging account counts, the TOPUP count, insufficient-balance and reconciliation-failure counters |
+| Derived, not measured | Revenue and balance gauges (CDR totals × configured rates, not the charging ledger, ignoring top-ups) |
+
+Scenario values carry `[lab scenario value, not measured]` in their Prometheus `# HELP` text (N2 and QoE say when they fall back), and alerts built on them (N4, PDU, roaming, reconciliation, and N2 in-cluster) cannot fire. `measure-kpis.sh` writes `/tmp/kpi-latest.json` on the host, but the exporter pod reads the kind node's `/tmp`, so QoE panels show the exporter defaults unless that file is copied into the node container. The Kubernetes ConfigMap embeds [`scripts/telecom-exporter.py`](scripts/telecom-exporter.py) verbatim: after editing the script run `python3 scripts/sync-exporter-configmap.py` (the unit tests fail when the two drift). See the [metrics source map](docs/observability/metrics-source-map.md) before treating a panel as a direct measurement.
 
 ### Grafana dashboard
 
@@ -496,6 +510,22 @@ bash scripts/run-gui.sh start
 
 Open the Control Center at `http://127.0.0.1:8088`. The GUI and charging service run as the current user; gNodeBs and UEs need root for host networking and TUN namespaces. The cluster itself must already be running. For first-time setup, follow the numbered bootstrap steps above; a real reboot may require starting the Podman kind node and rechecking pods before launching the RAN.
 
+The Control Center listens on `127.0.0.1` by default. Because its API is unauthenticated, a non-loopback `GUI_HOST` (for example `0.0.0.0`) is refused at start-up unless `GUI_ALLOW_REMOTE=1` is also exported. In that case, list the names clients use in `GUI_ALLOWED_HOSTS` (for example `labhost:8088,192.168.1.20:8088`), since requests for any other `Host` are rejected. Do this only on a trusted lab network. Its call and KPI buttons run `scripts/test-ims-call.sh` and `scripts/measure-kpis.sh` as root through `sudo` with a fixed argument list (`sudo -n` unless a password is supplied). No password is stored in the repository; choose one of:
+
+1. **Recommended:** add a narrowly scoped `NOPASSWD` sudoers rule (`sudo visudo -f /etc/sudoers.d/allo`), replacing `<user>` and `<repo>` (and `/usr/bin/bash` if `command -v bash` differs):
+
+   ~~~text
+   <user> ALL=(root) NOPASSWD: /usr/bin/bash <repo>/scripts/test-ims-call.sh *, \
+       /usr/bin/bash <repo>/scripts/measure-kpis.sh --json, \
+       /usr/bin/touch /tmp/stop_ims_call.flag, /usr/bin/rm -f /tmp/stop_ims_call.flag, \
+       /usr/bin/pkill -9 -f run_callee.py, /usr/bin/pkill -9 -f run_caller.py
+   ~~~
+
+2. Export `ALLO_SUDO_PASSWORD` in the shell that runs `run-gui.sh`. The GUI reads it once at start-up, removes it from its own environment so child processes do not inherit it, and passes it only on `sudo -S`'s standard input, never on a command line. It still remains in the shell that exported it, so prefer option 1.
+3. Start the GUI as root (`sudo bash scripts/run-gui.sh start`); this also lets the Subscribers view read per-UE namespace counters, which are otherwise reported as `UNKNOWN`.
+
+Without any of these, the call and KPI buttons fail with a sudo "password is required" error instead of prompting.
+
 ### 5. Verify
 
 Read-only health checks:
@@ -512,7 +542,15 @@ Run the full end-to-end suite against an active lab:
 sudo bash scripts/verify-lab.sh
 ~~~
 
-The lab suite exercises live core, RAN, IMS, and service paths; it can generate SIP calls, CDRs, telemetry, and charging activity. Additional subsystem checks are available as `scripts/verify-gui.sh`, `scripts/verify-rating.sh`, `scripts/verify-erlang-charging.sh`, `scripts/verify-observability.sh`, `scripts/verify-alerting.sh`, and `scripts/verify-grafana.sh`. The Erlang EUnit suite is run with `cd services/charging-erlang && rebar3 eunit`.
+The lab suite exercises live core, RAN, IMS, and service paths; it can generate SIP calls, CDRs, telemetry, and charging activity. Additional subsystem checks are available as `scripts/verify-gui.sh`, `scripts/verify-rating.sh`, `scripts/verify-erlang-charging.sh`, `scripts/verify-observability.sh`, `scripts/verify-alerting.sh`, and `scripts/verify-grafana.sh`.
+
+Offline tests need no cluster, no root and no running services, and never touch `data/charging.sqlite`:
+
+~~~bash
+cd services/charging-erlang && rebar3 eunit && cd ../..   # Erlang charging service
+python3 -m unittest discover -s tests -v                   # Python charging, GUI API, monitoring config
+python3 scripts/sync-exporter-configmap.py --check         # deployed exporter matches its source
+~~~
 
 ## Endpoints and APIs
 
@@ -541,6 +579,14 @@ The GUI server exposes these current routes:
 - **GET** `/api/network/topology`, `/api/system/health`, `/api/actions/call-status`
 - **POST** `/api/actions/trigger-call`, `/api/actions/start-call`, `/api/actions/hangup-call`
 - **POST** `/api/actions/topup`, `/api/actions/recharge`, `/api/actions/quote`, `/api/actions/reconcile`, `/api/actions/measure-kpis`
+
+Every POST needs the `X-CSRF-Token` header with the server's per-process token. The dashboard sends it automatically; scripts can read it from `GET /api/csrf-token`. Request bodies must be `application/json`. A browser request whose `Origin`, `Referer` or `Sec-Fetch-Site` shows another site is rejected with `403`, as is any request whose `Host` is not `127.0.0.1`, `localhost`, `[::1]` or a `GUI_ALLOWED_HOSTS` entry:
+
+~~~bash
+TOKEN=$(curl -s http://127.0.0.1:8088/api/csrf-token | jq -r .csrf_token)
+curl -s -X POST -H "X-CSRF-Token: ${TOKEN}" -H "Content-Type: application/json" \
+     -d '{"account_id":"acc-ue1","duration":60}' http://127.0.0.1:8088/api/actions/quote
+~~~
 
 ## Repository map and documentation
 
@@ -593,5 +639,23 @@ Further reading:
 ## Scope and security
 
 - ALLO is a simulated lab: UERANSIM is not physical radio hardware, and the platform does not implement a complete operator roaming security boundary.
-- The checked-in manifests use lab credentials and configure Grafana anonymous access with the `Admin` role. The Control Center has no independent authentication or role system, and its server defaults to listening on `0.0.0.0`.
+- The checked-in manifests use lab SIP credentials. Grafana allows anonymous read-only access; its admin password is generated by `start-lab.sh` into the `grafana-admin` Secret. The AMFs refuse null ciphering and integrity (NEA0/NIA0). PFCP is not published on the host, which applies only to newly created clusters. The Control Center has no independent authentication or role system; it listens on `127.0.0.1` unless `GUI_HOST` is set (for example `GUI_HOST=0.0.0.0`), validates call parameters against a fixed list (caller/callee `1`–`3`, duration 0–3600 s or `manual`), runs privileged scripts with argument vectors rather than shell strings, and sends no CORS headers.
+- Privileged GUI actions use `sudo`. The recommended setup is a `NOPASSWD` sudoers rule limited to `scripts/test-ims-call.sh` and `scripts/measure-kpis.sh` (plus the stop-flag `touch`/`rm` and the `pkill` clean-up; see [step 4](#4-start-the-radio-subscribers-and-gui)). Because those scripts live in a user-writable checkout, the rule effectively grants that user password-less root; make the scripts root-owned and not user-writable if that matters. The alternative, `ALLO_SUDO_PASSWORD`, keeps the password in the environment of the shell that started the GUI. Earlier revisions piped a hard-coded sudo password from the source code, so treat any password that matched it as public and change it.
+- The Python charging fallback (`services/charging-server.py`) identifies itself on `/health` as `"service": "charging-python"` with `"implementation": "python-fallback"`; only the Erlang service reports `charging-erlang` and an OTP release.
+- Cross-site protection for the Control Center:
+  - every state-changing `POST` requires the per-process CSRF token in `X-CSRF-Token`, a same-origin `Origin`/`Referer`/`Sec-Fetch-Site`, and a JSON body;
+  - every request requires an allowed `Host`, which defeats DNS rebinding;
+  - pages send `X-Frame-Options: DENY` and `frame-ancestors 'none'`;
+  - no CORS headers are sent.
+
+  This stops other web sites open in the operator's browser from driving the API. It is not authentication: any local process (or any network client once `GUI_ALLOW_REMOTE=1`) can fetch the token and call the API.
+- The charging API on `:8085` (Erlang service and Python fallback) is unauthenticated. Anyone who can reach it can credit accounts, and `POST /v1/fault/simulate` restarts the Erlang worker. Both implementations therefore:
+  - listen on `127.0.0.1` by default; a non-loopback `CHARGING_HOST` is refused unless `CHARGING_ALLOW_REMOTE=1`;
+  - answer only allowed `Host` names (`CHARGING_ALLOWED_HOSTS` adds more);
+  - reject any request carrying a cross-site `Origin` or `Sec-Fetch-Site`, since the API has no browser clients;
+  - require `application/json` request bodies;
+  - send no CORS headers.
+
+  Local processes can still use the API without credentials.
+- The S-CSCF escapes SIP header values in its CDR `INSERT`, so hostile text is stored literally. Treat CDR contents as untrusted input in anything that reads them. The P-CSCF accepts requests only under the identity that registered from that UE address, and the S-CSCF delivers every call through the P-CSCF, so requests sent around it are refused. After a P-CSCF restart, UEs must register again.
 - Keep management ports on a trusted lab network. Review and replace demo credentials and access settings before exposing any service beyond that environment.

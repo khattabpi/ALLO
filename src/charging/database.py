@@ -5,7 +5,8 @@ Database connection manager and schema migrations for Telecom Rating and Balance
 import os
 import sqlite3
 import yaml
-from typing import Optional, Dict, Any, List
+from contextlib import contextmanager
+from typing import Optional, Dict, Any, List, Iterator
 from .models import Account, RatePlan, Tariff, Transaction, RatedEvent, Reservation
 
 DEFAULT_DB_PATH = os.environ.get("CHARGING_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "charging.sqlite"))
@@ -23,6 +24,34 @@ class Database:
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA journal_mode = WAL")
         return con
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialized read-modify-write transaction for balance mutations.
+
+        BEGIN IMMEDIATE takes SQLite's write lock before the balance is read, so
+        concurrent requests (the charging API is a threaded HTTP server) cannot
+        both read the same balance and overwrite each other's update, and an
+        idempotency check cannot race with the insert it guards. Commits on
+        success, rolls back on any exception, and always closes the connection.
+        """
+        con = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        try:
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA journal_mode = WAL")
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                yield con
+            except BaseException:
+                # SQLite may already have rolled back (e.g. SQLITE_FULL); a second
+                # ROLLBACK would raise and hide the original exception.
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+            con.execute("COMMIT")
+        finally:
+            con.close()
 
     def init_schema(self):
         with self.get_connection() as con:
@@ -138,6 +167,18 @@ class Database:
                 description TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (account_id) REFERENCES charging_accounts(id)
+            );
+            """)
+
+            # 7. Data usage already billed per UE interface counter
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS data_usage_counters (
+                imsi TEXT NOT NULL,
+                dnn TEXT NOT NULL,
+                billed_total INTEGER NOT NULL DEFAULT 0,
+                seq INTEGER NOT NULL DEFAULT 0,
+                pending_total INTEGER,
+                PRIMARY KEY (imsi, dnn)
             );
             """)
 

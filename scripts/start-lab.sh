@@ -126,6 +126,22 @@ preload_images() {
   fi
 }
 
+# --- Never move an existing cluster to persistent volumes silently ----------
+# The volumes start empty: applying the manifests replaces the MongoDB and S-CSCF
+# pods, and data kept inside the old pods is lost unless it was backed up.
+check_storage_migration() {
+  local pending=""
+  if kubectl -n open5gs get statefulset mongodb >/dev/null 2>&1 \
+     && ! kubectl -n open5gs get pvc mongodb-data >/dev/null 2>&1; then pending=" MongoDB"; fi
+  if kubectl -n ims get deployment kamailio-scscf >/dev/null 2>&1 \
+     && ! kubectl -n ims get pvc scscf-db >/dev/null 2>&1; then pending="${pending} CDRs"; fi
+  if [[ -z "${pending}" || "${ALLO_STORAGE_MIGRATION:-}" == "backup-verified" ]]; then return 0; fi
+  err "Existing data without a persistent volume:${pending}. Nothing was applied."
+  err "Back it up and verify it (docs/OPERATIONS.md, 'Moving to persistent volumes'),"
+  err "then run again with ALLO_STORAGE_MIGRATION=backup-verified."
+  exit 1
+}
+
 # --- 5. Apply manifests ----------------------------------------------------
 apply_manifests() {
   log "Applying Open5GS 5GC manifests in ${REPO_ROOT}/k8s/..."
@@ -149,6 +165,10 @@ apply_manifests() {
     log "Applying Prometheus, Alertmanager & Grafana manifests in ${REPO_ROOT}/k8s/monitoring/..."
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/namespace.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/rbac.yaml"
+    if ! kubectl -n monitoring get secret grafana-admin >/dev/null 2>&1; then
+      head -c 24 /dev/urandom | base64 | tr -d '\n/+=' \
+        | kubectl -n monitoring create secret generic grafana-admin --from-file=password=/dev/stdin
+    fi
     kubectl apply -f "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"
@@ -195,6 +215,18 @@ wait_for_pods() {
 
 # --- 7. Provision subscriber ------------------------------------------------
 provision_subscriber() {
+  if [[ "${ALLO_STORAGE_MIGRATION:-}" == "backup-verified" ]]; then
+    warn "Storage migration: not provisioning defaults. Restore your subscribers with"
+    warn "  bash scripts/backup-lab.sh restore-mongo <backup> --yes"
+    return 0
+  fi
+  # add-subscriber.sh rewrites existing records, so run it only on an empty database
+  local count
+  count=$(kubectl -n open5gs exec mongodb-0 -- mongosh --quiet open5gs --eval 'db.subscribers.countDocuments()')
+  if [[ "${count}" != "0" ]]; then
+    log "MongoDB already has ${count} subscriber(s); leaving them unchanged."
+    return 0
+  fi
   log "Provisioning test subscribers (UE1 & UE2) in MongoDB..."
   bash "${REPO_ROOT}/scripts/add-subscriber.sh" all
 }
@@ -241,6 +273,7 @@ main() {
   setup_host_networking
   ensure_cluster
   preload_images
+  check_storage_migration
   apply_manifests
   wait_for_pods
   provision_subscriber

@@ -262,3 +262,88 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
   "message": "Simulated worker fault injected. Supervisor will restart charging_server."
 }
 ```
+
+> **Ledger.** With `CHARGING_LEDGER_FILE` set (the default in `run-erlang-charging.sh`)
+> the restarted worker reloads the ledger from disk. Without it state is in memory
+> and a restart re-seeds every account.
+
+---
+
+## 7. Call Charging Events, Validation & Error Semantics
+
+### 7.1 Charge a completed call
+- **Endpoint:** `POST /v1/charging/events` (alias `POST /v1/charging/call`)
+- **Required:** `session_id` or `call_id` (the idempotency key; JSON numbers are
+  normalised to strings) and `duration` (alias `duration_seconds` or `units`).
+- **Optional:** `account_id` (otherwise resolved from `caller` / `callee`),
+  `destination`, `service_type` (default `voice`), `dnn` (default `ims`).
+
+```json
+{
+  "session_id": "call-ue1-ue2-1764150000@10.46.0.10",
+  "account_id": "acc-ue1",
+  "caller": "sip:ue1@ims.lab",
+  "callee": "sip:ue2@ims.lab",
+  "service_type": "voice",
+  "duration": 10.0
+}
+```
+
+- **First request:** `200 OK` with `"status": "CHARGED"`, `transaction_id`,
+  `tariff_id`, `destination_type` (the classification the tariff was selected
+  with), `total_charge`, `available_balance` and `consumed_balance`.
+- **Replay of the same Call-ID:** `200 OK` with `"status": "EXISTING"`; the
+  response reports the account, `transaction_id` and `total_charge` of the
+  original CHARGE entry, and no second debit is made — even if the replay names
+  a different or unknown account.
+
+### 7.2 Validation errors
+
+| Condition | HTTP | Message |
+| --- | --- | --- |
+| No `session_id` / `call_id` | `400` | `Missing required field: session_id or call_id` |
+| No `duration` / `duration_seconds` / `units` | `400` | `Missing required field: duration` |
+| Non-numeric, negative or non-finite usage quantity | `400` | `... invalid_units` |
+| `caller` / `callee` / `session_id` of the wrong JSON type | `400` | `... invalid_caller` / `invalid_callee` / `invalid_session_id` |
+| Non-numeric or negative `actual_charge` on `/v1/charging/consume` | `400` | `... invalid_charge_amount` (reservation stays `ACTIVE`) |
+| Account cannot be resolved | `404` | `Account not found` |
+| Charge exceeds available balance | `402` | `Insufficient balance for call charging` |
+| Unexpected exception while handling the request | `500` | `... internal_error` |
+
+`/v1/rating/quote` applies the same usage-quantity rules: numeric strings such as
+`"60"` are accepted, anything else that is not a non-negative number returns `400`.
+
+An unexpected exception is caught inside `charging_server`, logged with a
+depth-limited stack trace, and answered with `internal_error`; the ledger state is
+kept. Malformed requests therefore cannot trigger the supervisor restart described
+in section 6.
+
+---
+
+## 8. Network Exposure & Cross-Site Requests
+
+The charging API has no authentication, so both implementations on `:8085`
+(Erlang/OTP and the Python fallback `services/charging-server.py`) limit who can
+reach it:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `CHARGING_HOST` | `127.0.0.1` | Listen address (Erlang: overrides the `http_ip` application setting). |
+| `CHARGING_ALLOW_REMOTE` | unset | Must be `1` for a non-loopback `CHARGING_HOST` such as `0.0.0.0`; otherwise the service refuses to start. |
+| `CHARGING_ALLOWED_HOSTS` | unset | Extra `Host` header values to serve (`name`, `name:port`, `[v6]:port`, comma-separated). |
+
+Request checks, applied before routing:
+
+| Condition | HTTP |
+| --- | --- |
+| `Host` is not `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the configured bind address or a `CHARGING_ALLOWED_HOSTS` entry (DNS rebinding) | `403` |
+| `Origin` header present and not this server's own origin (a page on another site, or `null`) | `403` |
+| `Sec-Fetch-Site` present and not `same-origin` / `none` | `403` |
+| `POST` with a body whose `Content-Type` is not `application/json` (e.g. a `text/plain` or form post) | `415` |
+
+The service sends no CORS headers. Legitimate clients (the Control Center
+backend, `test-ims-call.sh`, the verify scripts, `curl`) are not browsers and are
+unaffected. A body-less `POST` such as `/v1/fault/simulate` from `curl` still
+works, but the same request from a web page is rejected because the browser
+adds `Origin` / `Sec-Fetch-Site`. None of this is authentication: any process on
+the host can still call the API.

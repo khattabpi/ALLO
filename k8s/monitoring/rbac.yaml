@@ -28,3 +28,60 @@ roleRef:
   kind: ClusterRole
   name: telecom-monitoring-role
   apiGroup: rbac.authorization.k8s.io
+---
+# The exporter reads pods/deployments and runs kamcmd/sqlite queries in the
+# S-CSCF pod, so it may exec in the ims namespace only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: telecom-exporter
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: telecom-exporter-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: telecom-exporter-read
+subjects:
+  - kind: ServiceAccount
+    name: telecom-exporter
+    namespace: monitoring
+roleRef:
+  kind: ClusterRole
+  name: telecom-exporter-read
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: telecom-exporter-exec
+  namespace: ims
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: telecom-exporter-exec
+  namespace: ims
+subjects:
+  - kind: ServiceAccount
+    name: telecom-exporter
+    namespace: monitoring
+roleRef:
+  kind: Role
+  name: telecom-exporter-exec
+  apiGroup: rbac.authorization.k8s.io

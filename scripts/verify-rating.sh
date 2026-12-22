@@ -409,7 +409,7 @@ else
 fi
 
 # [RATING-22] Grafana Dashboard Section J
-PANEL_COUNT=$(curl -s -u admin:admin http://172.19.0.2:30300/api/dashboards/uid/5g-ims-telecom-overview | jq '.dashboard.panels | length' 2>/dev/null || echo "0")
+PANEL_COUNT=$(curl -s http://172.19.0.2:30300/api/dashboards/uid/5g-ims-telecom-overview | jq '.dashboard.panels | length' 2>/dev/null || echo "0")
 if [[ "$PANEL_COUNT" -ge 50 ]]; then
     check_pass "[RATING-22] Grafana Dashboard Section J" "${PANEL_COUNT} visual panels loaded including Section J Revenue & Balance"
 else

@@ -41,6 +41,12 @@ FAILED_COUNT=0
 PROM_URL="http://172.19.0.2:30090"
 AM_URL="http://172.19.0.2:30093"
 GRAFANA_URL="http://172.19.0.2:30300"
+# Anonymous access is read-only; API checks log in with the generated admin password (read via stdin config)
+gcurl() {
+    local pw
+    pw="$(kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.password}' 2>/dev/null | base64 -d)"
+    curl -K <(printf 'user = "admin:%s"' "${pw}") "$@"
+}
 
 # Safety trap: restore open5gs-bsf if script is interrupted during fault injection
 trap 'kubectl -n open5gs scale deployment/open5gs-bsf --replicas=1 >/dev/null 2>&1' EXIT INT TERM
@@ -258,7 +264,7 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${CYAN}4. Grafana Alerting Integration${NC}"
 
-GRAFANA_DS=$(curl -s "${GRAFANA_URL}/api/datasources" || echo "[]")
+GRAFANA_DS=$(gcurl -s "${GRAFANA_URL}/api/datasources" || echo "[]")
 if echo "$GRAFANA_DS" | grep -q '"type":\s*"alertmanager"'; then
     check_pass "[ALERT-19] Grafana Alertmanager Integration" "Alertmanager datasource provisioned & queryable in Grafana"
 else

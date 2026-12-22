@@ -13,7 +13,7 @@ This runbook covers the end-to-end lifecycle, day-to-day operations, testing, an
 | **Control Center** | ALLO Web GUI | `http://127.0.0.1:8088` | Host daemon | HTTP |
 | **BSS Charging** | Erlang/OTP Cowboy REST API | `http://127.0.0.1:8085` | Host daemon | HTTP |
 | **Observability** | Prometheus Server | `http://172.19.0.2:30090` | K8s: `monitoring` | HTTP |
-| **Observability** | Grafana Dashboards | `http://172.19.0.2:30300` | K8s: `monitoring` (admin/admin) | HTTP |
+| **Observability** | Grafana Dashboards | `http://172.19.0.2:30300` | K8s: `monitoring` (anonymous read-only) | HTTP |
 | **Observability** | Alertmanager | `http://172.19.0.2:30093` | K8s: `monitoring` | HTTP |
 | **Observability** | Telecom Metrics Exporter | `http://172.19.0.2:9100/metrics` | K8s: `monitoring` | HTTP |
 | **5G Core** | Home AMF (N2 NGAP) | `172.19.0.2:38412` | K8s: `open5gs` | SCTP |
@@ -319,7 +319,7 @@ sum(open5gs_5gc_nf_status)
 
 ### 6.3 Grafana Dashboards (:30300)
 
-Access Grafana at `http://172.19.0.2:30300` (default credentials: `admin` / `admin`).
+Access Grafana at `http://172.19.0.2:30300` (anonymous read-only; admin password: `kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.password}' | base64 -d`).
 Open dashboard: **`5G SA Core & IMS Telecom Overview`**.
 - **Section A–C:** Executive Health, Infrastructure Readiness, 5G Core NFs
 - **Section D–F:** SIP Signaling, RTPEngine Media Quality, Voice QoE (PDD, CST, MOS)
@@ -450,3 +450,32 @@ rm -f /tmp/ueransim-*.log /tmp/telecom-gui.* /tmp/erlang_charging.* /tmp/kpi-lat
   "
   ```
   Expected response: `1234_1 d6:result4:ponge`.
+
+## Backup and recovery
+
+~~~bash
+bash scripts/backup-lab.sh backup              # writes backups/<timestamp>/ and verifies it
+bash scripts/backup-lab.sh verify backups/<timestamp>
+bash scripts/backup-lab.sh restore-mongo backups/<timestamp> --yes
+~~~
+
+Run it as a user whose `kubectl` reaches the cluster. MongoDB and the CDR database
+use persistent volumes (`mongodb-data`, `scscf-db`). They survive pod and node restarts,
+but not deletion of the kind cluster or of the claims.
+Restoring MongoDB only inserts missing documents, and CDRs are restored only into an
+empty table. Putting the charging databases back is a manual step. The Erlang ledger file
+is copied too; restore it with the service stopped.
+
+### Moving to persistent volumes
+
+`start-lab.sh` refuses to update a cluster that still keeps MongoDB or CDR data inside
+its pods, because the new volumes start empty.
+
+1. `bash scripts/backup-lab.sh backup`, and check the result.
+2. Run your usual `start-lab.sh` command with `ALLO_STORAGE_MIGRATION=backup-verified`.
+   It does not provision default subscribers in this mode.
+3. `bash scripts/backup-lab.sh restore-mongo <backup> --yes` puts your subscribers back.
+4. `bash scripts/backup-lab.sh restore-cdrs <backup> --yes`, before the first new call:
+   it refuses to write into a CDR table that already has records.
+
+For a stopped node, run `sudo bash scripts/backup-stopped-node.sh` before starting it.

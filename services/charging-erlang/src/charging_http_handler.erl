@@ -12,8 +12,74 @@
 init(Req0, State) ->
     Method = cowboy_req:method(Req0),
     Path = cowboy_req:path(Req0),
-    Req = handle_request(Method, Path, Req0),
+    Req = case request_rejection(Method, Req0) of
+        ok -> handle_request(Method, Path, Req0);
+        {reject, Status, Message} -> reply_error(Status, Message, Req0)
+    end,
     {ok, Req, State}.
+
+%%--------------------------------------------------------------------
+%% Request origin guard
+%%--------------------------------------------------------------------
+%% Legitimate clients (the Control Center backend and the call / verify scripts)
+%% are not browsers: they send no Origin or Sec-Fetch-Site header and use a
+%% loopback Host. Refusing browser cross-site signals blocks CSRF, including
+%% body-less and text/plain form POSTs such as POST /v1/fault/simulate, and the
+%% Host allow-list blocks DNS rebinding. No CORS headers are ever sent.
+request_rejection(Method, Req) ->
+    Host = lower(cowboy_req:header(<<"host">>, Req, <<>>)),
+    {_LocalIp, LocalPort} = cowboy_req:sock(Req),
+    Origin = cowboy_req:header(<<"origin">>, Req),
+    FetchSite = lower(cowboy_req:header(<<"sec-fetch-site">>, Req, <<>>)),
+    OwnOrigins = [<<"http://", Host/binary>>, <<"https://", Host/binary>>],
+    Checks = [
+        {not lists:member(Host, allowed_hosts(LocalPort)), 403,
+         <<"Host '", Host/binary, "' is not served here; add it to CHARGING_ALLOWED_HOSTS if clients use that name">>},
+        {Origin =/= undefined andalso not lists:member(lower(Origin), OwnOrigins), 403,
+         <<"Cross-origin browser requests are not accepted by the charging API">>},
+        {FetchSite =/= <<>> andalso not lists:member(FetchSite, [<<"same-origin">>, <<"none">>]), 403,
+         <<"Cross-site browser requests are not accepted by the charging API">>},
+        {Method =:= <<"POST">> andalso cowboy_req:has_body(Req) andalso not is_json_body(Req), 415,
+         <<"Request bodies must be sent as application/json">>}
+    ],
+    case [{Status, Message} || {true, Status, Message} <- Checks] of
+        [] -> ok;
+        [{Status, Message} | _] -> {reject, Status, Message}
+    end.
+
+allowed_hosts(Port) ->
+    P = integer_to_binary(Port),
+    Bind = case os:getenv("CHARGING_HOST") of
+        H when H =:= false; H =:= ""; H =:= "0.0.0.0"; H =:= "::" -> [];
+        H -> [host_entry(H, P)]
+    end,
+    Extra = case os:getenv("CHARGING_ALLOWED_HOSTS") of
+        false -> [];
+        List -> [host_entry(Item, P) || Item <- string:split(List, ",", all), string:trim(Item) =/= ""]
+    end,
+    [<<"127.0.0.1:", P/binary>>, <<"localhost:", P/binary>>, <<"[::1]:", P/binary>>] ++ Bind ++ Extra.
+
+%% Normalise "name", "name:port", "[v6]", "[v6]:port" or a bare IPv6 address.
+host_entry(Value, P) ->
+    V = lower(unicode:characters_to_binary(string:trim(Value))),
+    Colons = length(binary:matches(V, <<":">>)),
+    case {V, binary:match(V, <<"]:">>)} of
+        {<<"[", _/binary>>, nomatch} -> <<V/binary, ":", P/binary>>;
+        {<<"[", _/binary>>, _} -> V;
+        _ when Colons =:= 1 -> V;
+        _ when Colons =:= 0 -> <<V/binary, ":", P/binary>>;
+        _ -> <<"[", V/binary, "]:", P/binary>>
+    end.
+
+is_json_body(Req) ->
+    try cowboy_req:parse_header(<<"content-type">>, Req) of
+        {<<"application">>, <<"json">>, _Params} -> true;
+        _ -> false
+    catch
+        _:_ -> false
+    end.
+
+lower(Bin) when is_binary(Bin) -> string:lowercase(Bin).
 
 %%--------------------------------------------------------------------
 %% GET /health
@@ -109,7 +175,7 @@ handle_request(<<"POST">>, <<"/v1/rating/quote">>, Req0) ->
                     {error, account_not_found} ->
                         reply_error(404, <<"Account not found">>, Req);
                     {error, Reason} ->
-                        reply_error(400, iolist_to_binary(io_lib:format("Rating failed: ~p", [Reason])), Req)
+                        reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Rating failed: ~p", [Reason])), Req)
                 end
         end
     end);
@@ -139,7 +205,7 @@ handle_request(<<"POST">>, <<"/v1/charging/reserve">>, Req0) ->
                     {error, duplicate_session_id} ->
                         reply_error(409, <<"Duplicate active session reservation">>, Req);
                     {error, Reason} ->
-                        reply_error(400, iolist_to_binary(io_lib:format("Reservation failed: ~p", [Reason])), Req)
+                        reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Reservation failed: ~p", [Reason])), Req)
                 end
         end
     end);
@@ -166,7 +232,7 @@ handle_request(<<"POST">>, <<"/v1/charging/consume">>, Req0) ->
                     {error, insufficient_balance} ->
                         reply_error(402, <<"Insufficient balance for over-consumption">>, Req);
                     {error, Reason} ->
-                        reply_error(400, iolist_to_binary(io_lib:format("Consume failed: ~p", [Reason])), Req)
+                        reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Consume failed: ~p", [Reason])), Req)
                 end
         end
     end);
@@ -189,7 +255,7 @@ handle_request(<<"POST">>, <<"/v1/charging/refund">>, Req0) ->
                     {error, reservation_not_found} ->
                         reply_error(404, <<"Active reservation not found">>, Req);
                     {error, Reason} ->
-                        reply_error(400, iolist_to_binary(io_lib:format("Refund failed: ~p", [Reason])), Req)
+                        reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Refund failed: ~p", [Reason])), Req)
                 end
         end
     end);
@@ -229,7 +295,7 @@ handle_request(<<"POST">>, <<"/v1/accounts/", Rest/binary>>, Req0) ->
                             {error, account_not_found} ->
                                 reply_error(404, <<"Account not found">>, Req);
                             {error, Reason} ->
-                                reply_error(400, iolist_to_binary(io_lib:format("Topup failed: ~p", [Reason])), Req)
+                                reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Topup failed: ~p", [Reason])), Req)
                         end
                 end
             end);
@@ -264,8 +330,10 @@ handle_charge_call_request(Req0) ->
                 reply_error(404, <<"Account not found">>, Req);
             {error, missing_session_id} ->
                 reply_error(400, <<"Missing required field: session_id or call_id">>, Req);
+            {error, missing_duration} ->
+                reply_error(400, <<"Missing required field: duration">>, Req);
             {error, Reason} ->
-                reply_error(400, iolist_to_binary(io_lib:format("Call charging failed: ~p", [Reason])), Req)
+                reply_error(error_status(Reason), iolist_to_binary(io_lib:format("Call charging failed: ~p", [Reason])), Req)
         end
     end).
 
@@ -285,6 +353,11 @@ with_json_body(Req0, Fun) ->
                     reply_error(400, <<"Malformed JSON payload">>, Req1)
             end
     end.
+
+%% internal_error means charging_server caught an unexpected exception for this
+%% request (state was preserved); everything else is a client-side input error.
+error_status(internal_error) -> 500;
+error_status(_) -> 400.
 
 reply_json(Status, MapData, Req) ->
     Headers = #{

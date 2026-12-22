@@ -9,16 +9,15 @@ nodes:
   extraPortMappings:
   - containerPort: 38412
     hostPort: 38412
+    listenAddress: "127.0.0.1"
     protocol: SCTP
   # NOTE: 2152/udp (GTP-U) is intentionally NOT mapped to the host.
   # The UPF runs with hostNetwork: true, so it binds 2152 directly on the
   # node IP (172.19.0.2), reachable from the host over the kind bridge.
   # Mapping it here would make docker-proxy hold host 0.0.0.0:2152 and block
   # a local UERANSIM gNB from binding GTP-U. Reach the UPF at 172.19.0.2:2152.
-  - containerPort: 8805
-    hostPort: 8805
-    listenAddress: "0.0.0.0"
-    protocol: UDP
+  # 8805/udp (PFCP, N4) is not mapped either: only the SMFs inside the cluster
+  # use it, and it is unauthenticated.
   kubeadmConfigPatches:
   - |
     kind: ClusterConfiguration

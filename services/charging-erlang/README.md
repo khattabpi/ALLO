@@ -65,6 +65,8 @@ Every subscriber account maintains a multi-bucket balance structure:
 
 Base URL: `http://127.0.0.1:8085`
 
+The listener binds to `127.0.0.1` only. A non-loopback `CHARGING_HOST` (e.g. `0.0.0.0`) is refused unless `CHARGING_ALLOW_REMOTE=1`. Every endpoint also returns `403` for an unknown `Host` header or a cross-site browser request (`Origin` / `Sec-Fetch-Site`), and `415` for a non-JSON POST body. See [Network Exposure & Cross-Site Requests](../../docs/charging/erlang-api.md#8-network-exposure--cross-site-requests).
+
 | Method | Endpoint | Description | Status Codes |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | Service health, OTP release, and timestamp | `200` |
@@ -76,7 +78,7 @@ Base URL: `http://127.0.0.1:8085`
 | `POST` | `/v1/accounts/:id/topup` | Alias for account balance credit | `200`, `400`, `404` |
 | `GET` | `/v1/tariffs` | List all active tariff rules | `200` |
 | `POST` | `/v1/rating/quote` | Rate quote for voice duration or data units | `200`, `400`, `404` |
-| `POST` | `/v1/charging/events` | Direct rating & debit for completed call event | `200`, `400`, `402`, `404` |
+| `POST` | `/v1/charging/events` | Direct rating & debit for completed call event (`session_id` and `duration` required; replays return `EXISTING`) | `200`, `400`, `402`, `404`, `500` |
 | `POST` | `/v1/charging/reserve` | Lock credit for an active call session | `200`, `400`, `402`, `404`, `409` |
 | `POST` | `/v1/charging/consume` | Finalize session charge with unused credit refund | `200`, `400`, `402`, `404` |
 | `POST` | `/v1/charging/refund` | Release unconsumed credit hold | `200`, `400`, `404` |

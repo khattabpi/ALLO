@@ -103,6 +103,9 @@ The GUI server (`server.py`) exposes the following endpoints:
 | `POST` | `/api/actions/quote` | Simulate rating quote calculation |
 | `POST` | `/api/actions/reconcile` | Trigger instant financial ledger audit |
 | `POST` | `/api/actions/measure-kpis` | Measure real RFC 3550 jitter, MOS score, and PDD |
+| `GET` | `/api/csrf-token` | Per-process CSRF token required in the `X-CSRF-Token` header of every POST |
+
+All POST routes reject requests without a valid `X-CSRF-Token`, requests whose `Origin` / `Referer` / `Sec-Fetch-Site` show another site, and non-JSON bodies (`403` / `415`). Every route rejects a `Host` header other than `127.0.0.1`, `localhost`, `[::1]` or a `GUI_ALLOWED_HOSTS` entry. The server listens on `127.0.0.1` unless `GUI_HOST` is set, and refuses a non-loopback `GUI_HOST` unless `GUI_ALLOW_REMOTE=1`.
 
 ---
 

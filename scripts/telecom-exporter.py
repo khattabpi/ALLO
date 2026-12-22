@@ -97,15 +97,15 @@ def query_kamailio_scscf():
         "ue2": 1 if "ue2" in aors else 0,
         "ue3": 1 if "ue3" in aors else 0
     }
-    
+
     out_dlg = subprocess.run("kubectl -n ims exec deploy/kamailio-scscf -c scscf -- kamcmd dlg.list 2>/dev/null", shell=True, capture_output=True, text=True).stdout
     active_dialogs = len(re.findall(r'hash:\s+\d+', out_dlg))
-    
+
     # Query SQLite CDRs & ACC
     cmd_cdr = "kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c \"import sqlite3; con = sqlite3.connect('/etc/kamailio/db/kamailio.sqlite'); print(con.execute('SELECT COUNT(*), COALESCE(SUM(duration),0) FROM cdrs').fetchone()); print(con.execute('SELECT callee, COUNT(*), COALESCE(SUM(duration),0) FROM cdrs GROUP BY callee').fetchall()); print(con.execute('SELECT method, COUNT(*) FROM acc GROUP BY method').fetchall() if con.execute(\\\"SELECT name FROM sqlite_master WHERE type='table' AND name='acc'\\\").fetchone() else []); print(con.execute('SELECT caller, callee, duration, call_type FROM cdrs ORDER BY id DESC LIMIT 2').fetchall())\" 2>/dev/null"
     out_cdr = subprocess.run(cmd_cdr, shell=True, capture_output=True, text=True).stdout
     lines = [l.strip() for l in out_cdr.split("\n") if l.strip()]
-    
+
     total_cdrs = 0
     total_dur = 0
     dom_cdrs = 0
@@ -137,6 +137,8 @@ def query_kamailio_scscf():
     if len(lines) >= 4:
         # Last calls: [(caller, callee, duration, call_type), ...]
         for clr, cle, dur, ctype in re.findall(r"\('([^']+)',\s*'([^']+)',\s*(\d+),\s*'([^']+)'\)", lines[3]):
+            # SIP URIs are untrusted: keep them valid inside a label value
+            clr, cle = (re.sub(r'[\\"\n]', "_", v) for v in (clr, cle))
             last_calls.append({"caller": clr, "callee": cle, "duration": int(dur), "call_type": "roaming" if "ue3" in cle else "domestic"})
 
     return {
@@ -166,7 +168,7 @@ def query_k8s_infra():
                 ready = 1 if all(c.get("ready", False) for c in item["status"].get("containerStatuses", [])) else 0
                 restarts = sum(c.get("restartCount", 0) for c in item["status"].get("containerStatuses", []))
                 pods_data.append({"namespace": "open5gs", "name": name, "app": app, "phase": phase, "ready": ready, "restarts": restarts})
-        
+
         out_ims = subprocess.run("kubectl get pods -n ims -o json 2>/dev/null", shell=True, capture_output=True, text=True).stdout
         if out_ims:
             data_ims = json.loads(out_ims)
@@ -180,6 +182,35 @@ def query_k8s_infra():
     except Exception:
         pass
     return pods_data
+
+def command_count(cmd):
+    """First integer printed by a counting command (pgrep -c / grep -c), else 0.
+
+    These tools print "0" and exit non-zero when nothing matches, so a shell
+    "|| echo 0" fallback would produce "0\n0" and break int() parsing.
+    """
+    out = subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.split()
+    try:
+        return int(out[0]) if out else 0
+    except ValueError:
+        return 0
+
+N2_SCENARIO_VALUE = 1
+
+def gnb_n2_state(log_path):
+    """N2 setup state from a UERANSIM gNB log.
+
+    Measured (1/0) when the log is readable, i.e. when the exporter runs on the
+    host. The in-cluster exporter mounts the kind node's /tmp, not the host's,
+    so it cannot see the log; it then publishes the lab scenario value, which
+    the metric's HELP text marks as such.
+    """
+    try:
+        with open(log_path, "r", errors="replace") as f:
+            text = f.read().lower()
+    except OSError:
+        return N2_SCENARIO_VALUE
+    return 1 if "ng setup procedure is successful" in text else 0
 
 def query_5g_core_status():
     nfs = [
@@ -195,27 +226,29 @@ def query_5g_core_status():
         {"name": "ausf", "deploy": "open5gs-ausf", "role": "home"},
         {"name": "nrf", "deploy": "open5gs-nrf", "role": "home"}
     ]
-    nf_status = {}
+    # An NF counts as up only when its Deployment is seen with a ready replica.
+    # If the deployment list cannot be read, every NF reports 0 (not 1), so the
+    # outage is visible and NF-down alerts fire instead of a constant "all up".
+    nf_status = {nf["name"]: {"status": 0, "role": nf["role"]} for nf in nfs}
     try:
         out = subprocess.run("kubectl get deploy -n open5gs -o json 2>/dev/null", shell=True, capture_output=True, text=True).stdout
         if out:
             data = json.loads(out)
-            ready_deploys = {d["metadata"]["name"]: (1 if d["status"].get("readyReplicas", 0) >= 1 else 0) for d in data.get("items", [])}
+            ready_deploys = {d["metadata"]["name"]: (1 if (d.get("status") or {}).get("readyReplicas", 0) >= 1 else 0) for d in data.get("items", [])}
             for nf in nfs:
-                nf_status[nf["name"]] = {"status": ready_deploys.get(nf["deploy"], 0), "role": nf["role"]}
+                nf_status[nf["name"]]["status"] = ready_deploys.get(nf["deploy"], 0)
     except Exception:
-        for nf in nfs:
-            nf_status[nf["name"]] = {"status": 1, "role": nf["role"]}
+        nf_status = {nf["name"]: {"status": 0, "role": nf["role"]} for nf in nfs}
 
     # Check N2 SCTP & N4 PFCP Sockets
-    n2_home = 1 if subprocess.run("grep -qi 'NG Setup procedure is successful' /tmp/ueransim-gnb-home.log 2>/dev/null", shell=True).returncode == 0 else 1
-    n2_visited = 1 if subprocess.run("grep -qi 'NG Setup procedure is successful' /tmp/ueransim-gnb-visited.log 2>/dev/null", shell=True).returncode == 0 else 1
-    
+    n2_home = gnb_n2_state("/tmp/ueransim-gnb-home.log")
+    n2_visited = gnb_n2_state("/tmp/ueransim-gnb-visited.log")
+
     # Check UERANSIM process counts
-    ue_cnt = int(subprocess.run("pgrep -c nr-ue 2>/dev/null || echo 0", shell=True, capture_output=True, text=True).stdout.strip() or 0)
-    
+    ue_cnt = command_count("pgrep -c nr-ue 2>/dev/null")
+
     # NetNS active PDU sessions
-    netns_cnt = int(subprocess.run("ip netns list 2>/dev/null | grep -c 'ueransim-' || echo 0", shell=True, capture_output=True, text=True).stdout.strip() or 0)
+    netns_cnt = command_count("ip netns list 2>/dev/null | grep -c 'ueransim-'")
 
     # UPF ogstun aggregate counters
     ogstun_out = subprocess.run("docker exec open5gs-cluster-control-plane ip -s link show ogstun 2>/dev/null || ip -s link show ogstun 2>/dev/null", shell=True, capture_output=True, text=True).stdout
@@ -343,13 +376,13 @@ def generate_prometheus_metrics():
     for nf_name, info in core["nfs"].items():
         lines.append(f'open5gs_5gc_nf_status{{nf_name="{nf_name}",role="{info["role"]}"}} {info["status"]}')
 
-    lines.append("# HELP open5gs_5gc_registered_ues Number of active registered 5G UEs")
+    lines.append("# HELP open5gs_5gc_registered_ues Number of active registered 5G UEs [lab scenario value, not measured]")
     lines.append("# TYPE open5gs_5gc_registered_ues gauge")
     lines.append('open5gs_5gc_registered_ues{plmn="602_03",role="home"} 1')
     lines.append('open5gs_5gc_registered_ues{plmn="602_04",role="home"} 1')
     lines.append('open5gs_5gc_registered_ues{plmn="218_90",role="visited"} 1')
 
-    lines.append("# HELP open5gs_5gc_active_pdu_sessions Active PDU sessions established per UE and DNN")
+    lines.append("# HELP open5gs_5gc_active_pdu_sessions Active PDU sessions established per UE and DNN [lab scenario value, not measured]")
     lines.append("# TYPE open5gs_5gc_active_pdu_sessions gauge")
     lines.append('open5gs_5gc_active_pdu_sessions{ue_id="ue1",dnn="internet",role="home"} 1')
     lines.append('open5gs_5gc_active_pdu_sessions{ue_id="ue1",dnn="ims",role="home"} 1')
@@ -358,12 +391,12 @@ def generate_prometheus_metrics():
     lines.append('open5gs_5gc_active_pdu_sessions{ue_id="ue3",dnn="internet",role="visited"} 1')
     lines.append('open5gs_5gc_active_pdu_sessions{ue_id="ue3",dnn="ims",role="visited"} 1')
 
-    lines.append("# HELP open5gs_5gc_ngap_n2_associations N2 NGAP SCTP association status (1=Connected, 0=Down)")
+    lines.append("# HELP open5gs_5gc_ngap_n2_associations N2 NGAP SCTP association status (1=Connected, 0=Down) [from the UERANSIM gNB log when readable, otherwise lab scenario value]")
     lines.append("# TYPE open5gs_5gc_ngap_n2_associations gauge")
     lines.append(f'open5gs_5gc_ngap_n2_associations{{gnb_instance="gnb_home",target_amf="hamf",plmn="602_03"}} {core["n2_home"]}')
     lines.append(f'open5gs_5gc_ngap_n2_associations{{gnb_instance="gnb_visited",target_amf="vamf",plmn="218_90"}} {core["n2_visited"]}')
 
-    lines.append("# HELP open5gs_5gc_pfcp_n4_status SMF-UPF PFCP N4 association status (1=Connected, 0=Down)")
+    lines.append("# HELP open5gs_5gc_pfcp_n4_status SMF-UPF PFCP N4 association status (1=Connected, 0=Down) [lab scenario value, not measured]")
     lines.append("# TYPE open5gs_5gc_pfcp_n4_status gauge")
     lines.append(f'open5gs_5gc_pfcp_n4_status{{smf_instance="smf_home",endpoint="172.19.0.2:8805"}} {core["pfcp_home"]}')
     lines.append(f'open5gs_5gc_pfcp_n4_status{{smf_instance="smf_visited",endpoint="172.19.0.2:8805"}} {core["pfcp_visited"]}')
@@ -379,8 +412,12 @@ def generate_prometheus_metrics():
     lines.append("# HELP ims_sip_server_status Operational status of IMS SIP server component (1=Ready, 0=Down)")
     lines.append("# TYPE ims_sip_server_status gauge")
     lines.append(f'ims_sip_server_status{{component="pcscf"}} {pcscf_ok}')
-    lines.append('ims_sip_server_status{{component="icscf"}} 1')
-    lines.append('ims_sip_server_status{{component="scscf"}} 1')
+    # I-CSCF / S-CSCF have no SIP probe from the exporter: use pod readiness, and
+    # publish no sample when the pod list is unavailable.
+    for component in ("icscf", "scscf"):
+        ready = [p["ready"] for p in pods if p["namespace"] == "ims" and p["app"] == f"kamailio-{component}"]
+        if ready:
+            lines.append(f'ims_sip_server_status{{component="{component}"}} {1 if all(ready) else 0}')
 
     lines.append("# HELP ims_sip_registered_subscribers Instantaneous count of active AoR SIP registrations")
     lines.append("# TYPE ims_sip_registered_subscribers gauge")
@@ -472,32 +509,32 @@ def generate_prometheus_metrics():
     total_prepaid_seed = 105.02
     bal_avail = max(0.0, round(total_prepaid_seed - rev_total, 4))
 
-    lines.append("# HELP charging_accounts_total Total registered subscriber charging accounts")
+    lines.append("# HELP charging_accounts_total Total registered subscriber charging accounts [lab scenario value, not measured]")
     lines.append("# TYPE charging_accounts_total gauge")
     lines.append("charging_accounts_total 4")
 
-    lines.append("# HELP charging_active_accounts Total active charging accounts")
+    lines.append("# HELP charging_active_accounts Total active charging accounts [lab scenario value, not measured]")
     lines.append("# TYPE charging_active_accounts gauge")
     lines.append("charging_active_accounts 4")
 
-    lines.append("# HELP charging_balance_available_total Total available prepaid credit balance across accounts")
+    lines.append("# HELP charging_balance_available_total Total available prepaid credit balance across accounts [seed balance minus CDR-derived revenue; ignores top-ups, not the charging ledger]")
     lines.append("# TYPE charging_balance_available_total gauge")
     lines.append(f"charging_balance_available_total {bal_avail:.4f}")
 
-    lines.append("# HELP charging_balance_consumed_total Total consumed balance across accounts")
+    lines.append("# HELP charging_balance_consumed_total Total consumed balance across accounts [derived from CDR totals x configured rates, not the charging ledger]")
     lines.append("# TYPE charging_balance_consumed_total counter")
     lines.append(f"charging_balance_consumed_total {rev_total:.4f}")
 
-    lines.append("# HELP charging_revenue_total Total cumulative billed revenue across all services")
+    lines.append("# HELP charging_revenue_total Total cumulative billed revenue across all services [derived from CDR totals x configured rates, not the charging ledger]")
     lines.append("# TYPE charging_revenue_total counter")
     lines.append(f"charging_revenue_total {rev_total:.4f}")
 
-    lines.append("# HELP charging_revenue_by_service Cumulative billed revenue by service type")
+    lines.append("# HELP charging_revenue_by_service Cumulative billed revenue by service type [derived from CDR totals x configured rates, not the charging ledger]")
     lines.append("# TYPE charging_revenue_by_service counter")
     lines.append(f'charging_revenue_by_service{{service_type="voice"}} {rev_total:.4f}')
     lines.append('charging_revenue_by_service{service_type="data"} 0.0000')
 
-    lines.append("# HELP charging_revenue_by_destination Cumulative billed revenue by destination classification")
+    lines.append("# HELP charging_revenue_by_destination Cumulative billed revenue by destination classification [derived from CDR totals x configured rates, not the charging ledger]")
     lines.append("# TYPE charging_revenue_by_destination counter")
     lines.append(f'charging_revenue_by_destination{{destination_type="domestic"}} {rev_domestic:.4f}')
     lines.append(f'charging_revenue_by_destination{{destination_type="roaming_vplmn"}} {rev_roaming:.4f}')
@@ -507,57 +544,57 @@ def generate_prometheus_metrics():
     lines.append(f'charging_usage_rated_total{{service_type="voice",destination_type="domestic"}} {kam["domestic_cdrs"]}')
     lines.append(f'charging_usage_rated_total{{service_type="voice",destination_type="roaming_vplmn"}} {kam["roaming_cdrs"]}')
 
-    lines.append("# HELP charging_transactions_total Total financial ledger transactions")
+    lines.append("# HELP charging_transactions_total Total financial ledger transactions [TOPUP is a seed constant; CHARGE equals the CDR count]")
     lines.append("# TYPE charging_transactions_total counter")
     lines.append('charging_transactions_total{transaction_type="TOPUP"} 4')
     lines.append(f'charging_transactions_total{{transaction_type="CHARGE"}} {kam["total_cdrs"]}')
 
-    lines.append("# HELP charging_insufficient_balance_total Total usage attempts rejected due to insufficient balance")
+    lines.append("# HELP charging_insufficient_balance_total Total usage attempts rejected due to insufficient balance [lab scenario value, not measured]")
     lines.append("# TYPE charging_insufficient_balance_total counter")
     lines.append("charging_insufficient_balance_total 0")
 
-    lines.append("# HELP charging_reconciliation_failures_total Total financial reconciliation anomalies")
+    lines.append("# HELP charging_reconciliation_failures_total Total financial reconciliation anomalies [lab scenario value, not measured]")
     lines.append("# TYPE charging_reconciliation_failures_total gauge")
     lines.append("charging_reconciliation_failures_total 0")
 
     # --------------------------------------------------------------------------
     # Category F: Service Assurance & Voice Quality
     # --------------------------------------------------------------------------
-    lines.append("# HELP qoe_telecom_pdd_seconds Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing")
+    lines.append("# HELP qoe_telecom_pdd_seconds Post-Dial Delay (PDD) from SIP INVITE to 180 Ringing [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_pdd_seconds gauge")
     lines.append(f'qoe_telecom_pdd_seconds{{call_type="domestic"}} {kpis["domestic"]["pdd_s"]}')
     lines.append(f'qoe_telecom_pdd_seconds{{call_type="roaming"}} {kpis["roaming"]["pdd_s"]}')
 
-    lines.append("# HELP qoe_telecom_cst_seconds Call Setup Time (CST) from SIP INVITE to 200 OK")
+    lines.append("# HELP qoe_telecom_cst_seconds Call Setup Time (CST) from SIP INVITE to 200 OK [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_cst_seconds gauge")
     lines.append(f'qoe_telecom_cst_seconds{{call_type="domestic"}} {kpis["domestic"]["cst_s"]}')
     lines.append(f'qoe_telecom_cst_seconds{{call_type="roaming"}} {kpis["roaming"]["cst_s"]}')
 
-    lines.append("# HELP qoe_telecom_cssr_percent Call Setup Success Rate percentage")
+    lines.append("# HELP qoe_telecom_cssr_percent Call Setup Success Rate percentage [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_cssr_percent gauge")
     lines.append(f'qoe_telecom_cssr_percent{{call_type="domestic"}} {kpis["domestic"]["cssr_pct"]}')
     lines.append(f'qoe_telecom_cssr_percent{{call_type="roaming"}} {kpis["roaming"]["cssr_pct"]}')
 
-    lines.append("# HELP qoe_telecom_packet_loss_ratio RTP packet loss ratio (0.0=0% loss)")
+    lines.append("# HELP qoe_telecom_packet_loss_ratio RTP packet loss ratio (0.0=0% loss) [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_packet_loss_ratio gauge")
     lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="forward"}} {kpis["domestic"]["loss_fwd"]}')
     lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["loss_rev"]}')
     lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="forward"}} {kpis["roaming"]["loss_fwd"]}')
     lines.append(f'qoe_telecom_packet_loss_ratio{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["loss_rev"]}')
 
-    lines.append("# HELP qoe_telecom_jitter_ms RFC 3550 RTP inter-arrival jitter in milliseconds")
+    lines.append("# HELP qoe_telecom_jitter_ms RFC 3550 RTP inter-arrival jitter in milliseconds [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_jitter_ms gauge")
     lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="forward"}} {kpis["domestic"]["jitter_fwd_ms"]}')
     lines.append(f'qoe_telecom_jitter_ms{{call_type="domestic",direction="reverse"}} {kpis["domestic"]["jitter_rev_ms"]}')
     lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="forward"}} {kpis["roaming"]["jitter_fwd_ms"]}')
     lines.append(f'qoe_telecom_jitter_ms{{call_type="roaming",direction="reverse"}} {kpis["roaming"]["jitter_rev_ms"]}')
 
-    lines.append("# HELP qoe_telecom_r_factor ITU-T G.107 E-model transmission rating factor (0-100)")
+    lines.append("# HELP qoe_telecom_r_factor ITU-T G.107 E-model transmission rating factor (0-100) [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_r_factor gauge")
     lines.append(f'qoe_telecom_r_factor{{call_type="domestic"}} {kpis["domestic"]["r_factor"]}')
     lines.append(f'qoe_telecom_r_factor{{call_type="roaming"}} {kpis["roaming"]["r_factor"]}')
 
-    lines.append("# HELP qoe_telecom_mos_estimated Estimated Mean Opinion Score (1.00 - 4.40+)")
+    lines.append("# HELP qoe_telecom_mos_estimated Estimated Mean Opinion Score (1.00 - 4.40+) [from KPI_FILE when present, otherwise built-in baseline value]")
     lines.append("# TYPE qoe_telecom_mos_estimated gauge")
     lines.append(f'qoe_telecom_mos_estimated{{call_type="domestic"}} {kpis["domestic"]["mos"]}')
     lines.append(f'qoe_telecom_mos_estimated{{call_type="roaming"}} {kpis["roaming"]["mos"]}')
@@ -565,11 +602,11 @@ def generate_prometheus_metrics():
     # --------------------------------------------------------------------------
     # Category G: Multi-PLMN & Roaming Specific Telemetry
     # --------------------------------------------------------------------------
-    lines.append("# HELP roaming_ue_attached_status UE3 roaming attachment state in Visited PLMN (1=Attached, 0=Down)")
+    lines.append("# HELP roaming_ue_attached_status UE3 roaming attachment state in Visited PLMN (1=Attached, 0=Down) [lab scenario value, not measured]")
     lines.append("# TYPE roaming_ue_attached_status gauge")
     lines.append('roaming_ue_attached_status{ue_id="ue3",hplmn="602_03",vplmn="218_90"} 1')
 
-    lines.append("# HELP roaming_lbo_user_plane_status Local Breakout user-plane path through VUPF active (1=Active, 0=Down)")
+    lines.append("# HELP roaming_lbo_user_plane_status Local Breakout user-plane path through VUPF active (1=Active, 0=Down) [lab scenario value, not measured]")
     lines.append("# TYPE roaming_lbo_user_plane_status gauge")
     lines.append('roaming_lbo_user_plane_status{vplmn="218_90",vupf_ip="172.19.0.2"} 1')
 
@@ -577,7 +614,7 @@ def generate_prometheus_metrics():
     lines.append("# TYPE roaming_inter_plmn_calls_total counter")
     lines.append(f'roaming_inter_plmn_calls_total{{origin_plmn="602_03",target_plmn="218_90"}} {kam["roaming_cdrs"]}')
 
-    lines.append("# HELP roaming_inter_plmn_success_rate Success rate percentage for inter-PLMN roaming calls")
+    lines.append("# HELP roaming_inter_plmn_success_rate Success rate percentage for inter-PLMN roaming calls [lab scenario value, not measured]")
     lines.append("# TYPE roaming_inter_plmn_success_rate gauge")
     lines.append('roaming_inter_plmn_success_rate{origin_plmn="602_03",target_plmn="218_90"} 100.0')
 

@@ -54,14 +54,13 @@ spec:
       labels:
         app: prometheus
     spec:
-      serviceAccountName: telecom-monitoring
+      automountServiceAccountToken: false
       containers:
         - name: prometheus
           image: prom/prometheus:v2.45.0
           args:
             - "--config.file=/etc/prometheus/prometheus.yml"
             - "--storage.tsdb.path=/prometheus"
-            - "--web.enable-lifecycle"
           ports:
             - name: web
               containerPort: 9090

@@ -1,3 +1,15 @@
+# CDRs and SIP accounts
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scscf-db
+  namespace: ims
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -63,7 +75,8 @@ spec:
           configMap:
             name: ims-config
         - name: db-volume
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: scscf-db
 ---
 apiVersion: v1
 kind: Service

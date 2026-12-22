@@ -15,9 +15,10 @@ Provides high-fidelity 3GPP/BSS compliant charging REST endpoints on port 8085:
 import os
 import sys
 import json
+import math
 import time
-import uuid
 import sqlite3
+import ipaddress
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
@@ -30,7 +31,11 @@ from src.charging import (
 )
 
 PORT = int(os.environ.get("CHARGING_PORT", 8085))
-HOST = os.environ.get("CHARGING_HOST", "0.0.0.0")
+# The API is unauthenticated (anyone who can reach it can credit accounts), so it
+# listens on loopback only. A non-loopback CHARGING_HOST additionally requires
+# CHARGING_ALLOW_REMOTE=1; the server refuses to start otherwise.
+HOST = os.environ.get("CHARGING_HOST", "127.0.0.1")
+ALLOW_REMOTE = os.environ.get("CHARGING_ALLOW_REMOTE", "").strip() == "1"
 
 db = Database()
 rating_engine = RatingEngine(db)
@@ -43,16 +48,141 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
+def is_loopback_host(host):
+    host = (host or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def bind_rejection(host, allow_remote):
+    """Error message when binding to ``host`` would expose the API unintentionally, else None."""
+    if is_loopback_host(host) or allow_remote:
+        return None
+    return (f"Refusing to listen on {host}: the charging API is unauthenticated. Keep the default "
+            "CHARGING_HOST=127.0.0.1, or set CHARGING_ALLOW_REMOTE=1 to accept exposing it on that "
+            "interface (and list the names clients use in CHARGING_ALLOWED_HOSTS).")
+
+
+def host_entry(value, port):
+    """Normalise 'name', 'name:port', '[v6]', '[v6]:port' or a bare IPv6 address to a Host header value."""
+    value = (value or "").strip().lower()
+    if not value:
+        return None
+    if value.startswith("["):
+        return value if "]:" in value else f"{value}:{port}"
+    if value.count(":") == 1:
+        return value
+    if ":" in value:
+        return f"[{value}]:{port}"
+    return f"{value}:{port}"
+
+
+def allowed_host_headers(port, bind_host, extra):
+    """Host header values served: loopback names, the bind address and CHARGING_ALLOWED_HOSTS."""
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    if bind_host and bind_host not in ("0.0.0.0", "::"):
+        hosts.add(host_entry(bind_host, port))
+    for item in (extra or "").split(","):
+        entry = host_entry(item, port)
+        if entry:
+            hosts.add(entry)
+    return hosts
+
+
+ALLOWED_HOSTS = allowed_host_headers(PORT, HOST, os.environ.get("CHARGING_ALLOWED_HOSTS", ""))
+
+
+class InvalidField(ValueError):
+    """A request field is present but not a usable value (HTTP 400)."""
+
+
+def parse_number(body, keys, default=None, required=False, allow_zero=True):
+    """Reads the first present key in ``keys`` as a finite, non-negative float.
+
+    JSON numbers and numeric strings are accepted. Missing values return
+    ``default`` (or raise when ``required``); anything non-numeric, negative,
+    NaN or infinite raises InvalidField instead of being coerced.
+    """
+    for key in keys:
+        value = body.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            raise InvalidField(f"Invalid numeric field: {key}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise InvalidField(f"Invalid numeric field: {key}")
+        if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
+            raise InvalidField(f"Invalid numeric field: {key}")
+        return number
+    if required:
+        raise InvalidField(f"Missing required field: {keys[0]}")
+    return default
+
+
+def optional_text(body, key):
+    value = body.get(key)
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if not isinstance(value, str):
+        raise InvalidField(f"Invalid field: {key}")
+    return value or None
+
+
 class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        # No CORS headers: this API is called by local services and scripts, never
+        # by web pages, so browsers must not be allowed to read it cross-origin.
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
+    def request_rejection(self):
+        """Return (status, message) for requests that must be refused, else None.
+
+        Legitimate clients (the Control Center backend, call and verify scripts)
+        are not browsers: they send no Origin / Sec-Fetch-Site headers and use a
+        loopback Host. Anything carrying a browser cross-site signal is refused,
+        which blocks CSRF (including body-less and text/plain form POSTs) and
+        DNS rebinding.
+        """
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in ALLOWED_HOSTS:
+            return 403, f"Host '{host}' is not served here; add it to CHARGING_ALLOWED_HOSTS if clients use that name"
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip().lower() not in (f"http://{host}", f"https://{host}"):
+            return 403, "Cross-origin browser requests are not accepted by the charging API"
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return 403, "Cross-site browser requests are not accepted by the charging API"
+        if self.command == "POST":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return 400, "Invalid Content-Length"
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if length > 0 and ctype != "application/json":
+                return 415, "Request bodies must be sent as application/json"
+        return None
+
+    def guard(self):
+        rejection = self.request_rejection()
+        if rejection is None:
+            return True
+        self.reply_error(rejection[1], rejection[0])
+        return False
+
     def do_OPTIONS(self):
+        if not self.guard():
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -78,6 +208,8 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         return {}
 
     def do_GET(self):
+        if not self.guard():
+            return
         url_path = self.path.split("?")[0].rstrip("/")
         if not url_path:
             url_path = "/"
@@ -124,6 +256,17 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             self.reply_error("Endpoint not found", 404)
 
     def do_POST(self):
+        if not self.guard():
+            return
+        try:
+            self.route_post()
+        except InvalidField as e:
+            self.reply_error(str(e), 400)
+        except Exception as e:  # keep the client informed instead of dropping the connection
+            self.log_error("Unhandled error on POST %s: %r", self.path, e)
+            self.reply_error("Internal charging error", 500)
+
+    def route_post(self):
         url_path = self.path.split("?")[0].rstrip("/")
 
         if url_path == "/v1/rating/quote":
@@ -147,11 +290,14 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     # Handlers
     def handle_health(self):
+        # Identify the implementation truthfully: this is the Python fallback,
+        # not the Erlang/OTP service, and it persists to SQLite.
         self.reply_json({
             "status": "UP",
-            "service": "charging-erlang",
+            "service": "charging-python",
+            "implementation": "python-fallback",
+            "persistence": "sqlite",
             "version": "1.0.0",
-            "otp_release": "25",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         })
 
@@ -288,17 +434,23 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         dest = body.get("destination", "domestic")
         service = body.get("service_type", "voice")
         dnn = body.get("dnn", "any")
-        duration = float(body.get("duration", body.get("units", 60.0)))
+        duration = parse_number(body, ["duration", "units"], default=60.0)
 
-        # Match tariff
+        # Same classification rule as the Erlang service: a subscriber whose
+        # serving PLMN differs from its home PLMN is always rated as roaming.
+        if account.serving_plmn and account.serving_plmn != account.plmn:
+            dest = "roaming_vplmn"
+
+        # Match tariff, preferring exact destination and DNN over 'any' rules
         with db.get_connection() as con:
             cur = con.cursor()
             cur.execute("""
-            SELECT * FROM tariffs 
-            WHERE rate_plan_id = ? AND service_type = ? 
+            SELECT * FROM tariffs
+            WHERE rate_plan_id = ? AND service_type = ?
               AND (destination_type = ? OR destination_type = 'any')
-              AND (dnn = ? OR dnn = 'any');
-            """, (account.rate_plan, service, dest, dnn))
+              AND (dnn = ? OR dnn = 'any')
+            ORDER BY (destination_type = ?) DESC, (dnn = ?) DESC, id ASC;
+            """, (account.rate_plan, service, dest, dnn, dest, dnn))
             row = cur.fetchone()
 
         if not row:
@@ -308,7 +460,6 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         t = dict(row)
         min_u = max(duration, float(t["min_units"]))
         gran = float(t["granularity_units"])
-        import math
         billable = int(math.ceil(min_u / gran) * gran)
         usage_charge = round(billable * (float(t["unit_rate"]) / float(t["unit_size"])), 4)
         setup_charge = round(float(t["setup_charge"]), 4)
@@ -330,15 +481,14 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def handle_topup(self, account_id):
         body = self.read_json_body()
-        amount = float(body.get("amount", 0.0))
+        amount = parse_number(body, ["amount"], required=True, allow_zero=False)
         description = body.get("description", "Manual Account Topup")
-        if amount <= 0:
-            self.reply_error("Invalid topup amount: must be positive number", 400)
-            return
+        reference_id = (optional_text(body, "reference_id") or optional_text(body, "idempotency_key")
+                        or optional_text(body, "ref_id"))
 
-        ok, msg, tx = balance_manager.topup_account(account_id, amount, description)
+        ok, msg, tx = balance_manager.topup_account(account_id, amount, description, reference_id)
         if not ok:
-            self.reply_error(msg, 400)
+            self.reply_error(msg, 404 if "not found" in msg else 400)
             return
 
         acc = balance_manager.get_account(account_id)
@@ -348,23 +498,33 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             "balance_available": round(acc.balance_available, 4),
             "balance_reserved": round(acc.balance_reserved, 4),
             "balance_consumed": round(acc.balance_consumed, 4),
-            "transaction_id": tx.id if tx else ""
+            "currency": acc.currency,
+            "status": acc.status,
+            "transaction_id": tx.id if tx else "",
+            "idempotent_replay": msg.startswith("Idempotent")
         })
 
     def handle_reserve(self):
         body = self.read_json_body()
         account_id = body.get("account_id")
-        session_id = body.get("session_id")
-        amount = float(body.get("estimated_amount", body.get("amount", 0.0)))
+        session_id = optional_text(body, "session_id")
+        amount = parse_number(body, ["estimated_amount", "amount"], required=True, allow_zero=False)
         service = body.get("service_type", "voice")
 
-        if not account_id or not session_id or amount <= 0:
-            self.reply_error("Missing account_id, session_id, or valid amount", 400)
+        if not account_id or not session_id:
+            self.reply_error("Missing account_id or session_id", 400)
             return
 
         ok, msg, res = balance_manager.reserve_balance(account_id, amount, session_id, service)
         if not ok:
-            status = 402 if "Insufficient" in msg else 400
+            if "Insufficient" in msg:
+                status = 402
+            elif "not found" in msg:
+                status = 404
+            elif "Duplicate" in msg:
+                status = 409
+            else:
+                status = 400
             self.reply_error(msg, status)
             return
 
@@ -376,18 +536,18 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
             "status": res.status
         })
 
-    def handle_consume(self):
-        body = self.read_json_body()
-        account_id = body.get("account_id")
-        session_id = body.get("session_id")
-        actual_charge = float(body.get("actual_charge", body.get("amount", 0.0)))
-
-        # Find reservation by session_id
+    def find_active_reservation(self, session_id):
         with db.get_connection() as con:
             cur = con.cursor()
             cur.execute("SELECT * FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';", (session_id,))
-            row = cur.fetchone()
+            return cur.fetchone()
 
+    def handle_consume(self):
+        body = self.read_json_body()
+        session_id = optional_text(body, "session_id")
+        actual_charge = parse_number(body, ["actual_charge", "amount"], required=True)
+
+        row = self.find_active_reservation(session_id) if session_id else None
         if not row:
             self.reply_error("Active reservation not found", 404)
             return
@@ -395,7 +555,7 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
         res_id = row["id"]
         ok, msg, tx = balance_manager.consume_reservation(res_id, actual_charge, f"Call completed: {session_id}")
         if not ok:
-            self.reply_error(msg, 400)
+            self.reply_error(msg, 402 if "Insufficient" in msg else 400)
             return
 
         self.reply_json({
@@ -407,51 +567,70 @@ class ChargingApiHandler(BaseHTTPRequestHandler):
 
     def handle_refund(self):
         body = self.read_json_body()
-        session_id = body.get("session_id")
+        session_id = optional_text(body, "session_id")
 
-        with db.get_connection() as con:
-            cur = con.cursor()
-            cur.execute("SELECT * FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';", (session_id,))
-            row = cur.fetchone()
-
+        row = self.find_active_reservation(session_id) if session_id else None
         if not row:
             self.reply_error("Active reservation not found", 404)
             return
 
-        res_id = row["id"]
-        ok, msg, tx = balance_manager.refund_reservation(res_id, f"Session aborted: {session_id}")
+        ok, msg, tx = balance_manager.release_reservation(row["id"])
         if not ok:
             self.reply_error(msg, 400)
             return
 
-        self.reply_json({"status": "RELEASED", "session_id": session_id})
+        self.reply_json({"status": "RELEASED", "session_id": session_id,
+                         "refunded_amount": row["reserved_amount"],
+                         "transaction_id": tx.id if tx else ""})
 
     def handle_charge_call(self):
         body = self.read_json_body()
-        account_id = body.get("account_id")
-        duration = float(body.get("duration", body.get("duration_seconds", 10.0)))
-        session_id = body.get("session_id", f"call-{uuid.uuid4().hex[:8]}")
+        # Same request contract as the Erlang service: the Call-ID is the
+        # idempotency key and the usage quantity must be supplied explicitly.
+        session_id = optional_text(body, "session_id") or optional_text(body, "call_id")
+        if not session_id:
+            self.reply_error("Missing required field: session_id or call_id", 400)
+            return
+        duration = parse_number(body, ["duration", "duration_seconds", "units"], required=True)
+        account_id = optional_text(body, "account_id")
+        caller = optional_text(body, "caller")
+        callee = optional_text(body, "callee")
 
         event = UsageEvent(
             id=session_id,
             source="api",
-            service_type="voice",
-            caller_id=account_id,
+            service_type=body.get("service_type", "voice"),
+            caller_id=account_id or caller,
+            callee_uri=callee,
             duration_seconds=duration
         )
         rated = rating_engine.rate_event(event)
-        ok, msg, tx = balance_manager.debit_account(rated.account_id, rated)
-        if not ok:
-            self.reply_error(msg, 402)
+        if rated.rating_status != "RATED":
+            status = 404 if rated.account_id == "UNKNOWN" else 400
+            self.reply_error(rated.rejection_reason or "Rating failed", status)
             return
 
+        ok, msg, tx = balance_manager.debit_account(rated.account_id, rated)
+        if not ok:
+            self.reply_error(msg, 402 if "Insufficient" in msg else 400)
+            return
+
+        acc = balance_manager.get_account(rated.account_id)
+        replay = msg.startswith("Idempotent")
+        charged = abs(tx.amount) if (replay and tx) else rated.total_charge
         self.reply_json({
-            "status": "CHARGED",
+            "status": "EXISTING" if replay else "CHARGED",
             "session_id": session_id,
             "account_id": rated.account_id,
-            "charged_amount": rated.total_charge,
+            "charged_amount": charged,
+            "total_charge": charged,
             "tariff_id": rated.tariff_id,
-            "transaction_id": tx.id if tx else ""
+            "destination_type": rated.destination_type,
+            "available_balance": round(acc.balance_available, 4),
+            "consumed_balance": round(acc.balance_consumed, 4),
+            "currency": acc.currency,
+            "transaction_id": tx.id if tx else "",
+            "explanation": rated.rating_explanation or ""
         })
 
     def handle_metrics(self):
@@ -487,8 +666,14 @@ charging_transactions_total {tx_count}
 
 
 def run():
+    refusal = bind_rejection(HOST, ALLOW_REMOTE)
+    if refusal:
+        print(f"[✗] {refusal}", file=sys.stderr)
+        sys.exit(2)
     server = ThreadedHTTPServer((HOST, PORT), ChargingApiHandler)
     print(f"[*] Telecom Charging REST API daemon running on http://{HOST}:{PORT}")
+    if not is_loopback_host(HOST):
+        print(f"[!] CHARGING_ALLOW_REMOTE=1: the unauthenticated API is reachable on {HOST}:{PORT}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

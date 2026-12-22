@@ -10,7 +10,9 @@
     start_link/0,
     start_link/1,
     get_port/0,
-    stop/0
+    stop/0,
+    listen_ip/0,
+    bind_ip/2
 ]).
 
 -export([
@@ -62,14 +64,58 @@ init([Port]) ->
     %% Stop existing listener if any
     try cowboy:stop_listener(ListenerRef) catch _:_ -> ok end,
 
-    case cowboy:start_clear(ListenerRef, [{port, Port}], #{env => #{dispatch => Dispatch}}) of
-        {ok, _Pid} ->
-            logger:info("[charging_http] Cowboy HTTP listener running on port ~p", [Port]),
-            {ok, #state{port = Port, listener_ref = ListenerRef}};
-        {error, Reason} ->
-            logger:error("[charging_http] Failed to start Cowboy on port ~p: ~p", [Port, Reason]),
-            {stop, Reason}
+    case listen_ip() of
+        {error, BindError} ->
+            logger:error("[charging_http] Refusing to start the HTTP listener: ~p. The charging API is "
+                         "unauthenticated; keep CHARGING_HOST=127.0.0.1 (the default) or set "
+                         "CHARGING_ALLOW_REMOTE=1 to accept network exposure.", [BindError]),
+            {stop, BindError};
+        {ok, IP} ->
+            TransportOpts = [{port, Port}, {ip, IP}] ++ [inet6 || tuple_size(IP) =:= 8],
+            case cowboy:start_clear(ListenerRef, TransportOpts, #{env => #{dispatch => Dispatch}}) of
+                {ok, _Pid} ->
+                    logger:info("[charging_http] Cowboy HTTP listener running on ~s:~p",
+                                [inet:ntoa(IP), Port]),
+                    {ok, #state{port = Port, listener_ref = ListenerRef}};
+                {error, Reason} ->
+                    logger:error("[charging_http] Failed to start Cowboy on port ~p: ~p", [Port, Reason]),
+                    {stop, Reason}
+            end
     end.
+
+%% Listen address. The API is unauthenticated (anyone who can reach it can credit
+%% accounts or reset the ledger), so it binds to loopback unless configured
+%% otherwise: the CHARGING_HOST environment variable overrides the http_ip
+%% application setting, and a non-loopback address additionally requires
+%% CHARGING_ALLOW_REMOTE=1.
+listen_ip() ->
+    Configured = case os:getenv("CHARGING_HOST") of
+        Unset when Unset =:= false; Unset =:= "" ->
+            application:get_env(charging_service, http_ip, "127.0.0.1");
+        Value ->
+            Value
+    end,
+    bind_ip(Configured, os:getenv("CHARGING_ALLOW_REMOTE") =:= "1").
+
+%% bind_ip(Address, AllowRemote) -> {ok, inet:ip_address()} | {error, Reason}
+bind_ip(IP, AllowRemote) when is_tuple(IP) ->
+    case is_loopback(IP) orelse AllowRemote of
+        true -> {ok, IP};
+        false -> {error, {remote_bind_not_allowed, inet:ntoa(IP)}}
+    end;
+bind_ip("localhost", AllowRemote) ->
+    bind_ip({127, 0, 0, 1}, AllowRemote);
+bind_ip(Address, AllowRemote) when is_list(Address) ->
+    case inet:parse_strict_address(string:trim(Address)) of
+        {ok, IP} -> bind_ip(IP, AllowRemote);
+        {error, _} -> {error, {invalid_bind_address, Address}}
+    end;
+bind_ip(Address, AllowRemote) when is_binary(Address) ->
+    bind_ip(binary_to_list(Address), AllowRemote).
+
+is_loopback({127, _, _, _}) -> true;
+is_loopback({0, 0, 0, 0, 0, 0, 0, 1}) -> true;
+is_loopback(_) -> false.
 
 handle_call(get_port, _From, State) ->
     {reply, {ok, State#state.port}, State};

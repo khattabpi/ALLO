@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- Grafana: random admin password from a Secret instead of `admin`, anonymous role `Viewer` instead of `Admin`. AMFs no longer offer NEA0/NIA0. New clusters do not publish PFCP and bind N2 to loopback. The exporter uses its own service account (exec limited to the `ims` namespace) instead of the cluster `admin.conf`, without `hostPID`.
+- IMS: the P-CSCF rejects requests whose From identity did not register from that UE address, and the S-CSCF routes every leg through the P-CSCF, closing caller spoofing and P-CSCF bypass. UEs must re-register after a P-CSCF restart.
+- S-CSCF: SIP header values are escaped for SQLite (doubled quotes) in the CDR `INSERT`; a crafted Call-ID or From-tag could forge CDRs or copy a subscriber's SIP password into one. CDR text is also no longer pasted into Python source run as root (`collect-charging-records.sh`), into GUI HTML, or unescaped into exporter labels.
+- Prometheus no longer runs with `--web.enable-lifecycle` (unauthenticated `/-/quit` and `/-/reload`); restart the deployment after changing its configuration.
+- Control Center: call and KPI actions no longer build root shell commands from request fields (unauthenticated command injection) and no longer embed a sudo password. Commands run as fixed argument vectors via `sudo -n`, a sudoers rule, or `ALLO_SUDO_PASSWORD`.
+- Control Center listens on `127.0.0.1` by default (`GUI_HOST` overrides) and no longer sends wildcard CORS headers.
+- Control Center: state-changing POSTs require a per-process CSRF token (`X-CSRF-Token`, served to the page and by `GET /api/csrf-token`), a same-origin `Origin`/`Referer`/`Sec-Fetch-Site` and a JSON body; every request requires an allowed `Host` (DNS rebinding); pages cannot be framed. A non-loopback `GUI_HOST` is refused unless `GUI_ALLOW_REMOTE=1`.
+- Charging API (Erlang and Python fallback): listens on `127.0.0.1` by default instead of all interfaces; a non-loopback `CHARGING_HOST` requires `CHARGING_ALLOW_REMOTE=1`. Cross-site browser requests (`Origin`, `Sec-Fetch-Site`), unknown `Host` headers and non-JSON bodies are rejected, so a web page can no longer credit accounts or call `/v1/fault/simulate`. The Python fallback no longer sends `Access-Control-Allow-Origin: *`.
+
+### Fixed
+- Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
+- Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.
+- Erlang charging: a non-numeric `actual_charge` was treated as 0 (full refund); a missing `duration` was charged as 10 s; negative durations were billed. All are rejected now.
+- Python charging: concurrent requests lost balance updates and charged one usage event several times. Balance mutations run in `BEGIN IMMEDIATE` transactions.
+- Python charging: `Infinity`/`NaN` top-ups were accepted, over-consumption beyond available funds recorded uncollected revenue, the refund endpoint called a non-existent method, top-up `reference_id` was ignored, and `/health` claimed to be the Erlang service.
+- Control Center: reconciliation FAIL (HTTP 500 from the Erlang API) was shown as UNKNOWN with 0 anomalies; offline sources were replaced by fabricated values (MOS 4.41, NFs UP, 3 subscribers online). Unavailable values are now null / UNKNOWN.
+- Control Center: the Rate Quote Calculator referenced non-existent element IDs and never sent a request; data quotes now convert MB to bytes and pass the `internet` DNN.
+- Exporter: the deployed ConfigMap ran an older copy that reported every NF as up, 3 registrations and all UEs as registered when none were, the P-CSCF as up when its probe failed, and RTPEngine bytes as GTP-U; it now embeds `scripts/telecom-exporter.py` (checked by tests). When Open5GS deployments cannot be listed every NF reports `0` instead of `1`. N2 is read from the gNB log when visible and otherwise published as the documented scenario value. Fixed a crash when no UE process is visible and invalid exposition lines (`{{component="icscf"}}`) that made Prometheus reject the scrape.
+- Control Center: the overview is `OPERATIONAL` only when the charging service and every reported 5GC NF are up; per-call RTP packet/loss figures and topology NF states are no longer invented; the reconciliation toast reports the real anomaly count.
+- `ChargingUnratedUsageHigh` alert used an invalid one-to-one `on()` match.
+
+### Added
+- Persistent volumes for MongoDB and the S-CSCF CDR database. `start-lab.sh` refuses to migrate an existing cluster until a backup is confirmed, and no longer rewrites existing subscribers. `scripts/backup-stopped-node.sh` backs up a stopped kind node.
+- `scripts/backup-lab.sh`: back up MongoDB, S-CSCF CDRs and the Python charging database, verify a backup, and re-insert missing subscribers without changing existing ones.
+- GitHub Actions workflow for the offline tests.
+- `tests/` Python unittest suite and the `charging_robustness_tests` / `charging_security_tests` EUnit modules.
+- `scripts/sync-exporter-configmap.py` to regenerate or check the exporter ConfigMap.
+
 ## [2.6.0] — 2026-08-16 (Phase 5.6)
 
 ### Added

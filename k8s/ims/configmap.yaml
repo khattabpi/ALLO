@@ -119,12 +119,21 @@ data:
     loadmodule "sanity.so"
     loadmodule "path.so"
     loadmodule "rtpengine.so"
+    loadmodule "htable.so"
     loadmodule "ctl.so"
     loadmodule "jsonrpcs.so"
 
     modparam("rr", "enable_full_lr", 1)
     modparam("rr", "append_fromtag", 1)
     modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:22222")
+
+    # Caller identity assertion (3GPP TS 24.229 P-CSCF role), kept in memory:
+    #   regs:   UE source address -> SIP identity that authenticated from it
+    #   caller/callee: Call-ID -> parties of each request admitted from a UE
+    # After a P-CSCF restart UEs must REGISTER again.
+    modparam("htable", "htable", "regs=>size=8;autoexpire=3600;")
+    modparam("htable", "htable", "caller=>size=10;autoexpire=14400;")
+    modparam("htable", "htable", "callee=>size=10;autoexpire=14400;")
 
     request_route {
         force_rport();
@@ -142,6 +151,10 @@ data:
         if (is_method("OPTIONS")) {
             sl_send_reply("200", "OK");
             exit;
+        }
+
+        if (!is_method("REGISTER")) {
+            route(ASSERT_IDENTITY);
         }
 
         # Handle in-dialog requests
@@ -169,6 +182,9 @@ data:
         if (is_method("REGISTER")) {
             xlog("L_INFO", "P-CSCF: Relaying REGISTER for $fu (Contact: $ct) to I-CSCF\n");
             add_path_received();
+            $avp(reg_src) = $si;
+            $avp(reg_aor) = $tu;
+            t_on_reply("REGISTER_REPLY");
             $du = "sip:kamailio-icscf.ims.svc.cluster.local:5060";
             t_relay();
             exit;
@@ -187,12 +203,9 @@ data:
                 t_on_reply("REPLY_HANDLER");
                 $du = "sip:kamailio-scscf.ims.svc.cluster.local:5060";
             } else {
-                # Terminating leg from S-CSCF -> UE
-                if (has_body("application/sdp")) {
-                    xlog("L_INFO", "P-CSCF: Offering SDP with RTPEngine for terminating INVITE\n");
-                    rtpengine_offer("replace-origin replace-session-connection ICE=remove");
-                }
-                t_on_reply("REPLY_HANDLER");
+                # Terminating leg from S-CSCF -> UE. SDP was already anchored in
+                # RTPEngine on the originating leg of the same call.
+                xlog("L_INFO", "P-CSCF: Delivering INVITE to $ru\n");
             }
             t_relay();
             exit;
@@ -212,6 +225,54 @@ data:
             $du = "sip:kamailio-scscf.ims.svc.cluster.local:5060";
         }
         t_relay();
+    }
+
+    # Exits with 403 unless the From identity is proven.
+    route[ASSERT_IDENTITY] {
+        if ($si =~ "^10\.46\.") {
+            # From a UE: From must be the identity registered from this address
+            if ($sht(regs=>$si) == $null || $sht(regs=>$si) != $fu) {
+                route(REJECT_IDENTITY);
+            }
+            if (has_totag() || is_method("ACK|CANCEL")) {
+                return;
+            }
+            # A Call-ID belongs to the identity that used it first
+            if ($sht(caller=>$ci) != $null && $sht(caller=>$ci) != $fu) {
+                route(REJECT_IDENTITY);
+            }
+            remove_hf("Route");
+            $sht(caller=>$ci) = $fu;
+            $sht(callee=>$ci) = $tu;
+            return;
+        }
+        # Any other source (normally the S-CSCF): only calls admitted above. The
+        # source address is not trusted, UE traffic to the cluster is masqueraded.
+        if ($sht(caller=>$ci) != $null && $sht(caller=>$ci) == $fu) {
+            return;
+        }
+        if (has_totag() && $sht(callee=>$ci) != $null && $sht(callee=>$ci) == $fu) {
+            return;
+        }
+        route(REJECT_IDENTITY);
+    }
+
+    route[REJECT_IDENTITY] {
+        xlog("L_WARN", "P-CSCF: Rejecting $rm from $si: unproven identity $fu (Call-ID $ci)\n");
+        if (!is_method("ACK")) {
+            sl_send_reply("403", "Caller Identity Not Verified");
+        }
+        exit;
+    }
+
+    onreply_route[REGISTER_REPLY] {
+        if (status == "200") {
+            if ($ct == $null) {
+                $sht(regs=>$avp(reg_src)) = $null;
+            } else {
+                $sht(regs=>$avp(reg_src)) = $avp(reg_aor);
+            }
+        }
     }
 
     onreply_route[REPLY_HANDLER] {
@@ -372,15 +433,30 @@ data:
 
         # In-dialog requests
         if (has_totag()) {
+            # A BYE cannot end a call that was never answered (dialog states 1 and 2)
+            if (is_method("BYE") && is_known_dlg() && ($dlg(state) == 1 || $dlg(state) == 2)) {
+                sl_send_reply("481", "Call Not Established");
+                exit;
+            }
             dlg_manage();
             if (is_method("BYE")) {
                 setflag(1);
                 $var(duration) = $TS - $dlg_var(start_ts);
-                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) VALUES ('$dlg_var(callid)', '$dlg_var(caller)', '$dlg_var(callee)', '$dlg_var(from_tag)', '$tt', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP')", "ra");
+                # SIP header values are untrusted. SQLite escapes a quote by doubling it;
+                # {sql.val} and {s.escape.common} use backslashes and are NOT safe here.
+                sql_query("cb", "INSERT INTO cdrs (callid, caller, callee, from_tag, to_tag, start_time, end_time, duration, sip_code, sip_reason, src_ip, call_type) VALUES ('$(dlg_var(callid){re.subst,/'/''/g})', '$(dlg_var(caller){re.subst,/'/''/g})', '$(dlg_var(callee){re.subst,/'/''/g})', '$(dlg_var(from_tag){re.subst,/'/''/g})', '$(tt{re.subst,/'/''/g})', datetime($dlg_var(start_ts), 'unixepoch', 'localtime'), datetime('now', 'localtime'), $var(duration), '200', 'OK', '$si', 'Vo5G-SIP')", "ra");
                 sql_result_free("ra");
                 xlog("L_INFO", "S-CSCF: Recorded CDR into SQLite for call $dlg_var(callid) (Duration: $var(duration)s)\n");
             }
             if (loose_route()) {
+                # Every leg goes back through the P-CSCF, which verifies identity
+                if (!($du =~ "^sip:10\.46\.0\.1(:5060)?(;|$)")) {
+                    xlog("L_WARN", "S-CSCF: Rejecting in-dialog $rm from $si routed around the P-CSCF ($du)\n");
+                    if (!is_method("ACK")) {
+                        sl_send_reply("403", "Forbidden");
+                    }
+                    exit;
+                }
                 record_route_preset("kamailio-scscf.ims.svc.cluster.local:5060");
                 t_relay();
                 exit;
@@ -439,6 +515,7 @@ data:
                 exit;
             }
 
+            route(VIA_PCSCF);
             xlog("L_INFO", "S-CSCF: Destination found: $du (RU: $ru). Relaying INVITE...\n");
             t_relay();
             exit;
@@ -446,10 +523,24 @@ data:
 
         # Other initial requests (MESSAGE, INFO, etc.)
         if (lookup("location")) {
+            route(VIA_PCSCF);
             record_route_preset("kamailio-scscf.ims.svc.cluster.local:5060");
             t_relay();
             exit;
         }
 
         sl_send_reply("404", "Not Found");
+    }
+
+    # Charging starts when the call is answered, not when it starts ringing
+    event_route[dialog:start] {
+        $dlg_var(start_ts) = $TS;
+    }
+
+    # Deliver through the P-CSCF only: it refuses requests it did not admit, so a
+    # request sent straight to the S-CSCF or I-CSCF never reaches a subscriber.
+    route[VIA_PCSCF] {
+        clear_branches();
+        remove_hf("Route");
+        $du = "sip:10.46.0.1:5060";
     }

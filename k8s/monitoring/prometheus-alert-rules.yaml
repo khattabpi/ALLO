@@ -309,7 +309,7 @@ data:
               runbook: "python3 scripts/rating-engine.py init-db"
 
           - alert: ChargingUnratedUsageHigh
-            expr: (charging_cdr_records_total - on() sum(charging_usage_rated_total)) > 50
+            expr: (sum(charging_cdr_records_total) - sum(charging_usage_rated_total)) > 50
             for: 1m
             labels:
               severity: warning

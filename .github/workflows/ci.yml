@@ -1,0 +1,44 @@
+name: CI
+
+# Offline checks only: no cluster, no root, no live lab.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-config:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --user --break-system-packages pyyaml
+      - name: Unit tests
+        run: python3 -W ignore -m unittest discover -s tests -v
+      - name: Exporter ConfigMap in sync
+        run: python3 scripts/sync-exporter-configmap.py --check
+      - name: Shell syntax
+        run: for f in scripts/*.sh; do bash -n "$f" || exit 1; done
+      - name: JavaScript syntax
+        run: for f in services/telecom-gui/static/js/*.js; do node --check "$f" || exit 1; done
+      - name: YAML parses
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+          for root in ("k8s", "configs", ".github/workflows"):
+              for p in pathlib.Path(root).rglob("*.y*ml"):
+                  list(yaml.safe_load_all(p.read_text()))
+          PY
+
+  erlang:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "26"
+          rebar3-version: "3.23"
+      - run: rebar3 eunit
+        working-directory: services/charging-erlang

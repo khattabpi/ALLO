@@ -15,6 +15,7 @@
 #   simulate-call            Simulate reserve/consume lifecycle for a call
 # ==============================================================================
 
+import hashlib
 import argparse
 import json
 import os
@@ -59,6 +60,24 @@ except Exception as e:
         pass
     return []
 
+def cdr_usage_id(db, cdr) -> str:
+    """Idempotency key of a call: Call-ID, caller and start time.
+
+    The CDR row id is not used because it restarts with a new S-CSCF database.
+    Calls rated under the old key (row id + first 12 Call-ID characters) keep it,
+    so they are never charged again. The old key was not unique: it counts only
+    when that record was rated after this call ended and has the same duration.
+    """
+    legacy = f"cdr-{cdr['id']}-{cdr['callid'][:12]}"
+    with db.get_connection() as con:
+        row = con.execute("SELECT raw_quantity, created_at FROM rated_usage "
+                          "WHERE source_record_id = ? AND rating_status = 'RATED'", (legacy,)).fetchone()
+    if (row and float(row["raw_quantity"]) == float(cdr["duration"])
+            and row["created_at"].replace("T", " ") >= str(cdr["end_time"])):
+        return legacy
+    identity = "\0".join(str(cdr[k]) for k in ("callid", "caller", "start_time"))
+    return "cdr2-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+
 def cmd_rate_cdrs(args):
     db = get_db()
     re = RatingEngine(db)
@@ -81,7 +100,7 @@ def cmd_rate_cdrs(args):
     print("-----------------------------------------------------------------------------------------------")
 
     for cdr in cdrs:
-        cdr_id_str = f"cdr-{cdr['id']}-{cdr['callid'][:12]}"
+        cdr_id_str = cdr_usage_id(db, cdr)
         usage_event = UsageEvent(
             id=cdr_id_str,
             source="kamailio_cdr",
@@ -156,6 +175,51 @@ print(json.dumps(res))
         pass
     return []
 
+def bill_data_usage(db, re, bm, r):
+    """Charges the bytes added since the last billed counter value.
+
+    Returns (rated, success, message, new_bytes), or None when nothing is new. The
+    usage id is numbered per counter and the target total is stored before the
+    debit, so a crash in between is neither charged twice nor lost.
+    """
+    key = (r["imsi"], r["dnn"])
+    total = r["rx_bytes"] + r["tx_bytes"]
+
+    def charged(con, usage_id):
+        return con.execute("SELECT 1 FROM charging_transactions WHERE reference_type = 'rated_usage' "
+                           "AND reference_id = ?", (usage_id,)).fetchone()
+
+    with db.transaction() as con:
+        row = con.execute("SELECT * FROM data_usage_counters WHERE imsi = ? AND dnn = ?", key).fetchone()
+        if row:
+            billed, seq, pending = row["billed_total"], row["seq"], row["pending_total"]
+        else:
+            # Usage charged before this table existed (single record "-b1")
+            old = con.execute("SELECT raw_quantity FROM rated_usage WHERE source_record_id = ? AND "
+                              "rating_status = 'RATED'", (f"data-usage-{key[0]}-{key[1]}-b1",)).fetchone()
+            billed, seq, pending = (int(old["raw_quantity"]) if old else 0), 0, None
+        if pending is not None and charged(con, f"data-usage-{key[0]}-{key[1]}-s{seq + 1}"):
+            billed, seq = pending, seq + 1
+        # A smaller counter means the UE interface was recreated
+        new_bytes = total - billed if total >= billed else total
+        con.execute("INSERT OR REPLACE INTO data_usage_counters VALUES (?, ?, ?, ?, ?)",
+                    (*key, billed, seq, total if new_bytes else None))
+    if new_bytes == 0:
+        return None
+
+    event = UsageEvent(id=f"data-usage-{key[0]}-{key[1]}-s{seq + 1}", source="netns_data",
+                       service_type="data", caller_id=r["imsi"], origin_plmn=r["plmn"], dnn=r["dnn"],
+                       bytes_downloaded=new_bytes)
+    rated = re.rate_event(event)
+    if rated.rating_status != "RATED":
+        return rated, False, rated.rejection_reason, new_bytes
+    success, msg, _ = bm.debit_account(rated.account_id, rated)
+    if success:
+        with db.transaction() as con:
+            con.execute("UPDATE data_usage_counters SET billed_total = pending_total, seq = seq + 1, "
+                        "pending_total = NULL WHERE imsi = ? AND dnn = ? AND seq = ?", (*key, seq))
+    return rated, success, msg, new_bytes
+
 def cmd_rate_data(args):
     db = get_db()
     re = RatingEngine(db)
@@ -168,35 +232,23 @@ def cmd_rate_data(args):
 
     print("-----------------------------------------------------------------------------------------------")
     printf_fmt = "%-18s %-12s %-10s %-14s %-12s %-10s %-10s\n"
-    print(printf_fmt % ("IMSI", "PLMN", "DNN", "Total Bytes", "Destination", "Charge", "Status"))
+    print(printf_fmt % ("IMSI", "PLMN", "DNN", "New Bytes", "Destination", "Charge", "Status"))
     print("-----------------------------------------------------------------------------------------------")
 
     total_data_revenue = 0.0
     for r in data_records:
-        total_bytes = r["rx_bytes"] + r["tx_bytes"]
-        # Batch usage id
-        usage_id = f"data-usage-{r['imsi']}-{r['dnn']}-b1"
-        event = UsageEvent(
-            id=usage_id,
-            source="netns_data",
-            service_type="data",
-            caller_id=r["imsi"],
-            origin_plmn=r["plmn"],
-            dnn=r["dnn"],
-            bytes_uploaded=r["tx_bytes"],
-            bytes_downloaded=r["rx_bytes"]
-        )
-
-        rated = re.rate_event(event)
-        if rated.rating_status == "RATED":
-            success, msg, tx = bm.debit_account(rated.account_id, rated)
-            status_label = "RATED" if success else ("EXISTING" if "Idempotent" in msg else "REJECTED")
-            if success and "Idempotent" not in msg:
-                total_data_revenue += rated.total_charge
-            print(printf_fmt % (
-                r["imsi"], r["plmn"], r["dnn"], f"{total_bytes} B",
-                rated.destination_type, f"{rated.total_charge:.4f} {rated.currency}", status_label
-            ))
+        result = bill_data_usage(db, re, bm, r)
+        if result is None:
+            print(printf_fmt % (r["imsi"], r["plmn"], r["dnn"], "0 B", "-", "-", "EXISTING"))
+            continue
+        rated, success, _, new_bytes = result
+        if success:
+            total_data_revenue += rated.total_charge
+        print(printf_fmt % (
+            r["imsi"], r["plmn"], r["dnn"], f"{new_bytes} B",
+            rated.destination_type, f"{rated.total_charge:.4f} {rated.currency}",
+            "RATED" if success else "REJECTED"
+        ))
 
     print("-----------------------------------------------------------------------------------------------")
     print(f"Data Usage Rating Complete. Total Data Revenue: {total_data_revenue:.4f} LAB")
