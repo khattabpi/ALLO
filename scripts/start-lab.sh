@@ -145,20 +145,31 @@ check_storage_migration() {
   exit 1
 }
 
+# apply_workload MANIFEST CONFIG_FILE...
+# Pods do not notice a changed ConfigMap. The hash of its file is part of the pod template, so
+# a changed file restarts the pods that use it and an unchanged one restarts nothing.
+apply_workload() {
+  local hash
+  hash="$(cat "${@:2}" | sha256sum | cut -c1-16)"
+  sed "s/CONFIG_HASH/${hash}/" "$1" | kubectl apply -f -
+}
+
 # --- 5. Apply manifests ----------------------------------------------------
 apply_manifests() {
   log "Applying Open5GS 5GC manifests in ${REPO_ROOT}/k8s/..."
   kubectl apply -f "${REPO_ROOT}/k8s/namespace.yaml"
+  mongo_ensure_secret
   kubectl apply -f "${REPO_ROOT}/k8s/mongodb.yaml"
+  kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
+  mongo_ensure_users
   kubectl apply -f "${REPO_ROOT}/k8s/configmap.yaml"
-  kubectl apply -f "${REPO_ROOT}/k8s/control-plane.yaml"
-  kubectl apply -f "${REPO_ROOT}/k8s/upf.yaml"
+  apply_workload "${REPO_ROOT}/k8s/control-plane.yaml" "${REPO_ROOT}/k8s/configmap.yaml"
+  apply_workload "${REPO_ROOT}/k8s/upf.yaml" "${REPO_ROOT}/k8s/configmap.yaml"
 
   if [ -d "${REPO_ROOT}/k8s/ims" ]; then
     log "Applying Kamailio IMS manifests in ${REPO_ROOT}/k8s/ims/..."
     kubectl apply -f "${REPO_ROOT}/k8s/ims/namespace.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/configmap.yaml"
-  mongo_ensure_secret
     kubectl apply -f "${REPO_ROOT}/k8s/ims/rtpengine.yaml"
     # Older versions had a Service for the control port, which is now loopback only
     kubectl -n "${IMS_NAMESPACE}" delete service rtpengine --ignore-not-found
@@ -176,21 +187,26 @@ apply_manifests() {
       head -c 24 /dev/urandom | base64 | tr -d '\n/+=' \
         | kubectl -n monitoring create secret generic grafana-admin --from-file=password=/dev/stdin
     fi
-    kubectl apply -f "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
+    apply_workload "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml" "${REPO_ROOT}/k8s/monitoring/telecom-exporter.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"
     fi
     if [ -f "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml" ]; then
-      kubectl apply -f "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml"
+      apply_workload "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml" "${REPO_ROOT}/k8s/monitoring/alertmanager.yaml"
     fi
-    kubectl apply -f "${REPO_ROOT}/k8s/monitoring/prometheus.yaml"
+    apply_workload "${REPO_ROOT}/k8s/monitoring/prometheus.yaml" "${REPO_ROOT}/k8s/monitoring/prometheus.yaml" "${REPO_ROOT}/k8s/monitoring/prometheus-alert-rules.yaml"
     if [ -f "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml" ]; then
       kubectl apply -f "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml"
     fi
     if [ -f "${REPO_ROOT}/k8s/monitoring/grafana.yaml" ]; then
-      kubectl apply -f "${REPO_ROOT}/k8s/monitoring/grafana.yaml"
+      apply_workload "${REPO_ROOT}/k8s/monitoring/grafana.yaml" "${REPO_ROOT}/k8s/monitoring/grafana.yaml" "${REPO_ROOT}/k8s/monitoring/grafana-dashboard-configmap.yaml"
     fi
   fi
+}
+
+# --- Network policies: last, when every namespace exists ---------------------
+apply_network_policies() {
+  kubectl apply -f "${REPO_ROOT}/k8s/network-policies.yaml"
 }
 
 # --- 6. Wait for pods -------------------------------------------------------
@@ -198,17 +214,12 @@ wait_for_pods() {
   log "Waiting for deployments and statefulsets in namespace '${NAMESPACE}' to become Ready..."
   kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
   local dep
-  for dep in open5gs-nrf open5gs-udr open5gs-udm open5gs-ausf open5gs-amf open5gs-smf open5gs-pcf open5gs-bsf open5gs-upf; do
+  for dep in open5gs-nrf open5gs-udr open5gs-udm open5gs-ausf open5gs-amf open5gs-v-amf open5gs-smf open5gs-v-smf open5gs-pcf open5gs-bsf open5gs-upf; do
     kubectl -n "${NAMESPACE}" rollout status "deployment/${dep}" --timeout="${POD_WAIT_TIMEOUT}"
   done
   pass "All Open5GS control-plane and user-plane deployments are Ready."
 
   if kubectl get ns "${IMS_NAMESPACE}" >/dev/null 2>&1; then
-# --- Network policies: last, when every namespace exists ---------------------
-apply_network_policies() {
-  kubectl apply -f "${REPO_ROOT}/k8s/network-policies.yaml"
-}
-
     log "Waiting for IMS deployments in namespace '${IMS_NAMESPACE}' to become Ready..."
     for dep in kamailio-scscf kamailio-icscf kamailio-pcscf rtpengine; do
       kubectl -n "${IMS_NAMESPACE}" rollout status "deployment/${dep}" --timeout="${POD_WAIT_TIMEOUT}"
@@ -277,6 +288,7 @@ print_status() {
   echo
   log "To verify full end-to-end lab health:"
   echo "    sudo bash scripts/verify-lab.sh"
+  echo "    sudo bash scripts/verify-isolation.sh"
   echo
 }
 
@@ -287,11 +299,10 @@ main() {
   preload_images
   check_storage_migration
   apply_manifests
+  apply_network_policies
   wait_for_pods
-  echo "    sudo bash scripts/verify-isolation.sh"
   provision_subscriber
   print_status
 }
 
 main "$@"
-  apply_network_policies

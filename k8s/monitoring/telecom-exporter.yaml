@@ -645,6 +645,8 @@ spec:
       app: telecom-exporter
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: telecom-exporter
     spec:
@@ -659,11 +661,11 @@ spec:
             - name: EXPORTER_PORT
               value: "9100"
             - name: RTPENGINE_HOST
-              value: "172.19.0.2"
+              value: "127.0.0.1"
             - name: RTPENGINE_PORT
               value: "22222"
             - name: PCSCF_HOST
-              value: "127.0.0.1"
+              value: "172.19.0.2"
             - name: PCSCF_PORT
               value: "5060"
             - name: KPI_FILE

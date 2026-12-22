@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Subscribers can no longer reach the core. The UPF drops their traffic to pods, services, the node and the host before its NAT; only SIP, RTP, ping and the internet are left. NetworkPolicies limit the traffic between pods. `scripts/verify-isolation.sh` checks both on the running lab.
+- MongoDB requires a login, with passwords generated into a Kubernetes Secret. `start-lab.sh` migrates existing data; see "MongoDB authentication" in `docs/OPERATIONS.md`.
+- The RTPEngine control port listens on the loopback address of the node only, and its Service is gone.
 - Grafana: random admin password from a Secret instead of `admin`, anonymous role `Viewer` instead of `Admin`. AMFs no longer offer NEA0/NIA0. New clusters do not publish PFCP and bind N2 to loopback. The exporter uses its own service account (exec limited to the `ims` namespace) instead of the cluster `admin.conf`, without `hostPID`.
 - IMS: the P-CSCF rejects requests whose From identity did not register from that UE address, and the S-CSCF routes every leg through the P-CSCF, closing caller spoofing and P-CSCF bypass. UEs must re-register after a P-CSCF restart.
 - S-CSCF: SIP header values are escaped for SQLite (doubled quotes) in the CDR `INSERT`; a crafted Call-ID or From-tag could forge CDRs or copy a subscriber's SIP password into one. CDR text is also no longer pasted into Python source run as root (`collect-charging-records.sh`), into GUI HTML, or unescaped into exporter labels.
@@ -28,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Charging: reserve + event + consume billed one session twice; the Python reconciliation did not notice. An unknown caller's call was charged to the recipient. `consume`/`refund` accepted another account. Inactive accounts were charged. Reservations never expired. A numeric top-up `reference_id` was credited on every retry (Erlang). Zero-second calls cost 0.07 (Erlang).
 - Charging: the Python API rejected every data event, and UE3 had no tariff for the IMS bearer (`tariff-premium-roaming-data-ims`, zero-rated like the others).
+- S-CSCF: a changed SIP password was reset to the default at every restart. A repeated BYE wrote a second CDR, and a BYE of an unknown dialog (after an S-CSCF restart) wrote one with a duration counted from 1970.
+- Pods kept running with their old configuration after a ConfigMap change; `start-lab.sh` now restarts those that use it.
+- The Call-IDs of the call scripts repeated (after 28 hours, or 100 seconds in `measure-kpis.sh`), and a call with a known Call-ID is not billed again.
 - `test-ims-call.sh` and `measure-kpis.sh` could decide that running UEs were missing (`grep -q` with `pipefail`) and restart all of them.
 - Exporter: calls to UE1 were missing from the call and revenue totals, and UE3 calls were priced with the standard roaming rate.
 - Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.

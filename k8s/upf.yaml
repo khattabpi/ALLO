@@ -30,6 +30,8 @@ spec:
       app: open5gs-upf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: open5gs-upf
     spec:
@@ -78,11 +80,11 @@ spec:
             - name: config-volume
               mountPath: /etc/open5gs/upf.yaml
               subPath: upf.yaml
-          ports:
-            - containerPort: 8805
             - name: config-volume
               mountPath: /etc/open5gs/ue-firewall.sh
               subPath: ue-firewall.sh
+          ports:
+            - containerPort: 8805
               protocol: UDP
               hostPort: 8805
             - containerPort: 2152

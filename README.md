@@ -569,7 +569,7 @@ The following ports are configured by the repository. `172.19.0.2` is the kind n
 | Home / visited AMF N2 | `172.19.0.2:38412` / `172.19.0.2:38413` | NGAP over SCTP |
 | UPF N3 / N4 | `172.19.0.2:2152` / `172.19.0.2:8805` | GTP-U / PFCP over UDP |
 | IMS P-CSCF | `10.46.0.1:5060` | SIP ingress on the IMS data path |
-| RTPEngine | `10.46.0.1:22222` | NG control over UDP; RTP relay ports are configured separately |
+| RTPEngine | `127.0.0.1:22222` on the node | NG control over UDP, for the P-CSCF and the exporter only; RTP relay ports are configured separately |
 
 ### Control Center API surface
 

@@ -72,7 +72,7 @@ This document maps every metric defined in [`metrics-model.md`](metrics-model.md
 ### 3.4 RTP Media Proxy Metrics
 | Metric | Source Component | Query / Extraction Command | Expected Baseline Value |
 |---|---|---|---|
-| `ims_rtp_proxy_status` | RTPEngine NG Protocol | Bencode `1234_1 d7:command4:pinge` to `172.19.0.2:22222` | `1` (`d6:result4:ponge`) |
+| `ims_rtp_proxy_status` | RTPEngine NG Protocol | Bencode `1234_1 d7:command4:pinge` to `127.0.0.1:22222` | `1` (`d6:result4:ponge`) |
 | `ims_rtp_packets_relayed_total` | RTPEngine Statistics | Bencode `1234_2 d7:command10:statisticse` $\rightarrow$ `relayedpackets` | $>0$ (increasing with calls) |
 | `ims_rtp_packet_errors_total` | RTPEngine Statistics | Bencode `1234_2 d7:command10:statisticse` $\rightarrow$ `relayedpacketerrors` | `0` |
 

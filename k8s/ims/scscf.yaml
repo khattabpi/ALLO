@@ -26,6 +26,8 @@ spec:
       app: kamailio-scscf
   template:
     metadata:
+      annotations:
+        allo/config-hash: CONFIG_HASH  # filled in by start-lab.sh; a new value restarts the pod
       labels:
         app: kamailio-scscf
     spec:
