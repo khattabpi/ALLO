@@ -147,7 +147,6 @@ data:
   udr.yaml: |
     logger:
       level: debug
-    db_uri: mongodb://mongodb:27017/open5gs
     udr:
       sbi:
         server:
@@ -291,7 +290,6 @@ data:
   pcf.yaml: |
     logger:
       level: debug
-    db_uri: mongodb://mongodb:27017/open5gs
     pcf:
       sbi:
         server:
@@ -305,7 +303,6 @@ data:
   bsf.yaml: |
     logger:
       level: debug
-    db_uri: mongodb://mongodb:27017/open5gs
     bsf:
       # The PCF discovers the BSF (nbsf-management) during SM policy setup to
       # bind the UE PDU session to a PCF. Without a BSF the PCF segfaults

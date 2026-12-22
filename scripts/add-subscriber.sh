@@ -15,6 +15,8 @@
 # ─────────────────────────────────────────────────────────────────
 
 set -euo pipefail
+# shellcheck source=mongo-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/mongo-lib.sh"
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -27,7 +29,7 @@ exec_mongo() {
     # Method 1: Kubernetes Pod (mongodb-0)
     if kubectl get pod -n open5gs mongodb-0 >/dev/null 2>&1 && [ "$(kubectl get pod -n open5gs mongodb-0 -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ]; then
         printf "${BLUE}[+] Using Kubernetes mongodb-0 pod in open5gs namespace...${NC}\n"
-        kubectl -n open5gs exec -i mongodb-0 -- mongosh --quiet --eval "${script}"
+        mongo_eval "${script}"
 
     # Method 2: Docker Compose container
     elif docker ps --format '{{.Names}}' 2>/dev/null | grep -qE '^mongodb$'; then

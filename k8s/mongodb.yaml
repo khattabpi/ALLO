@@ -42,6 +42,15 @@ spec:
       containers:
         - name: mongodb
           image: mongo:8.0
+          # Users are created by scripts/start-lab.sh (mongo_ensure_users)
+          args: ["--auth", "--bind_ip_all"]
+          env:
+            - name: MONGO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: root-password}
+            - name: MONGO_OPEN5GS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: open5gs-password}
           ports:
             - containerPort: 27017
           volumeMounts:

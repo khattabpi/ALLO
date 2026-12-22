@@ -74,7 +74,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-udrd", "-c", "/etc/open5gs/udr.yaml"]
           volumeMounts:
             - name: config-volume
@@ -387,7 +388,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-pcfd", "-c", "/etc/open5gs/pcf.yaml"]
           volumeMounts:
             - name: config-volume
@@ -432,7 +434,8 @@ spec:
           image: gradiant/open5gs:2.8.0
           env:
             - name: DB_URI
-              value: mongodb://mongodb:27017/open5gs
+              valueFrom:
+                secretKeyRef: {name: mongodb-auth, key: db-uri}
           command: ["open5gs-bsfd", "-c", "/etc/open5gs/bsf.yaml"]
           volumeMounts:
             - name: config-volume

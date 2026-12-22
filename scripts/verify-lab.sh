@@ -22,6 +22,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 if [ "${EUID}" -ne 0 ]; then
     exec sudo bash "$0" "$@"
 fi
+# shellcheck source=mongo-lib.sh
+source "${SCRIPT_DIR}/mongo-lib.sh"
 
 # Text formatting
 GREEN='\033[0;32m'
@@ -191,7 +193,7 @@ check_subscriber_db() {
     local count=0
 
     if [ "${K8S_ACTIVE}" = true ]; then
-        count=$(kubectl -n open5gs exec mongodb-0 -- mongosh --quiet --eval "db.getSiblingDB('open5gs').subscribers.countDocuments({imsi:'${imsi}'})" 2>/dev/null || echo "0")
+        count=$(mongo_eval "db.getSiblingDB('open5gs').subscribers.countDocuments({imsi:'${imsi}'})" 2>/dev/null || echo "0")
     elif command -v mongosh &>/dev/null; then
         count=$(mongosh --quiet --eval "db.getSiblingDB('open5gs').subscribers.countDocuments({imsi:'${imsi}'})" 2>/dev/null || echo "0")
     elif [ "${DOCKER_ACTIVE}" = true ]; then

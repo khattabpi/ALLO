@@ -14,6 +14,8 @@
 set -euo pipefail
 umask 077
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=mongo-lib.sh
+source "${REPO_ROOT}/scripts/mongo-lib.sh"
 CMD="${1:-}"; DIR="${2:-}"
 die() { echo "[backup-lab] ERROR: $*" >&2; exit 1; }
 
@@ -37,7 +39,7 @@ case "$CMD" in
     DIR="${DIR:-${REPO_ROOT}/backups/$(date +%Y%m%d-%H%M%S)}"
     [ -e "$DIR" ] && die "$DIR already exists"
     mkdir -p "$DIR"
-    kubectl -n open5gs exec mongodb-0 -- mongodump --quiet --db open5gs --archive --gzip > "$DIR/open5gs.archive.gz" || die "MongoDB backup failed"
+    mongo_tool mongodump --quiet --db open5gs --archive --gzip > "$DIR/open5gs.archive.gz" || die "MongoDB backup failed"
     kubectl -n ims exec deploy/kamailio-scscf -c scscf -- python3 -c "$sqlite_copy" /etc/kamailio/db/kamailio.sqlite > "$DIR/kamailio.sqlite" || die "CDR backup failed"
     charging="${CHARGING_DB_PATH:-${REPO_ROOT}/data/charging.sqlite}"
     if [ -f "$charging" ]; then python3 -c "$sqlite_copy" "$charging" > "$DIR/charging.sqlite"; fi
@@ -55,7 +57,7 @@ case "$CMD" in
     [ -d "$DIR" ] && [ "${3:-}" = "--yes" ] || die "usage: $0 restore-mongo DIR --yes"
     verify "$DIR"
     # No --drop: mongorestore only inserts, so existing subscribers are preserved.
-    kubectl -n open5gs exec -i mongodb-0 -- mongorestore --archive --gzip --nsInclude 'open5gs.*' < "$DIR/open5gs.archive.gz"
+    mongo_tool mongorestore --archive --gzip --nsInclude 'open5gs.*' < "$DIR/open5gs.archive.gz"
     ;;
   restore-cdrs)
     [ -d "$DIR" ] && [ "${3:-}" = "--yes" ] || die "usage: $0 restore-cdrs DIR --yes"

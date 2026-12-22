@@ -17,6 +17,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=mongo-lib.sh
+source "${SCRIPT_DIR}/mongo-lib.sh"
+
 # --- Config -----------------------------------------------------------------
 CLUSTER_NAME="open5gs-cluster"
 NODE_CONTAINER="${CLUSTER_NAME}-control-plane"
@@ -155,7 +158,10 @@ apply_manifests() {
     log "Applying Kamailio IMS manifests in ${REPO_ROOT}/k8s/ims/..."
     kubectl apply -f "${REPO_ROOT}/k8s/ims/namespace.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/configmap.yaml"
+  mongo_ensure_secret
     kubectl apply -f "${REPO_ROOT}/k8s/ims/rtpengine.yaml"
+  kubectl -n "${NAMESPACE}" rollout status statefulset/mongodb --timeout="${POD_WAIT_TIMEOUT}"
+  mongo_ensure_users
     kubectl apply -f "${REPO_ROOT}/k8s/ims/scscf.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/icscf.yaml"
     kubectl apply -f "${REPO_ROOT}/k8s/ims/pcscf.yaml"
@@ -222,7 +228,7 @@ provision_subscriber() {
   fi
   # add-subscriber.sh rewrites existing records, so run it only on an empty database
   local count
-  count=$(kubectl -n open5gs exec mongodb-0 -- mongosh --quiet open5gs --eval 'db.subscribers.countDocuments()')
+  count=$(mongo_eval 'db.getSiblingDB("open5gs").subscribers.countDocuments()')
   if [[ "${count}" != "0" ]]; then
     log "MongoDB already has ${count} subscriber(s); leaving them unchanged."
     return 0
