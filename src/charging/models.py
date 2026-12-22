@@ -6,6 +6,18 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
 import datetime
 
+# A call has two legs, billed separately (docs/charging/charging-rules.md). The session
+# id is the key of the originating leg. '#' cannot appear in a SIP Call-ID, so the key of
+# a terminating leg never equals the Call-ID of another call.
+ORIGINATING = "originating"
+TERMINATING = "terminating"
+TERMINATING_SUFFIX = "#terminating"
+
+
+def leg_key(session_id: str, leg: str = ORIGINATING) -> str:
+    return session_id + TERMINATING_SUFFIX if leg == TERMINATING else session_id
+
+
 @dataclass
 class Account:
     id: str
@@ -23,6 +35,10 @@ class Account:
     serving_plmn: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.datetime.utcnow().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.datetime.utcnow().isoformat())
+
+    @property
+    def is_roaming(self) -> bool:
+        return bool(self.serving_plmn) and self.serving_plmn != self.plmn
 
     @property
     def total_balance(self) -> float:
@@ -60,7 +76,6 @@ class UsageEvent:
     caller_uri: Optional[str] = None
     callee_uri: Optional[str] = None
     origin_plmn: Optional[str] = None
-    destination_plmn: Optional[str] = None
     dnn: Optional[str] = None
     duration_seconds: float = 0.0
     bytes_uploaded: int = 0
@@ -70,6 +85,7 @@ class UsageEvent:
     end_time: Optional[str] = None
     sip_code: Optional[int] = None
     sip_reason: Optional[str] = None
+    leg: str = ORIGINATING   # which side of a call is billed
 
 @dataclass
 class RatedEvent:
@@ -85,7 +101,7 @@ class RatedEvent:
     duration_charge: float
     total_charge: float
     currency: str
-    rating_status: str       # RATED, REJECTED, INSUFFICIENT_BALANCE, DUPLICATE_IGNORED
+    rating_status: str       # RATED, NOT_CHARGED, REJECTED, INSUFFICIENT_BALANCE, DUPLICATE_IGNORED
     usage_source: str = "kamailio_cdr"
     rejection_reason: Optional[str] = None
     rating_explanation: Optional[str] = None

@@ -162,6 +162,36 @@ class BalanceManagerTests(unittest.TestCase):
         self.assertTrue(ok3)
         self.assertReconciled()
 
+    def test_reconciliation_detects_a_leg_charged_twice(self):
+        """Older versions could book a rated charge and a consumed reservation for one session."""
+        _, _, res = self.bm.reserve_balance("acc-ue1", 1.0, "twice", "voice")
+        self.assertTrue(self.bm.consume_reservation(res.id, 0.25, "twice")[0])
+        self.assertReconciled()
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO charging_transactions VALUES ('tx-dup', 'acc-ue1', 'CHARGE', -0.25, 49.75, 49.5, "
+                        "'rated_usage', 'twice', '', '2026-01-01T00:00:00')")
+            con.execute("UPDATE charging_accounts SET balance_available = 49.5, balance_consumed = 0.5 "
+                        "WHERE id = 'acc-ue1'")
+        report = self.rec.run_reconciliation()
+        self.assertEqual("FAIL", report["status"])
+        self.assertIn("reference_id='twice'", report["anomalies"][0])
+
+    def test_concurrent_event_and_consume_bill_once(self):
+        _, _, res = self.bm.reserve_balance("acc-ue1", 1.0, "race-leg", "voice")
+        rated = self.rating.rate_event(UsageEvent(id="race-leg", source="api", service_type="voice",
+                                                  caller_id="acc-ue1", duration_seconds=10))
+        threads = [threading.Thread(target=self.bm.debit_account, args=("acc-ue1", rated)) for _ in range(8)]
+        threads += [threading.Thread(target=self.bm.consume_reservation, args=(res.id, 0.25, "race-leg"))
+                    for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        account = self.bm.get_account("acc-ue1")
+        self.assertEqual((49.75, 0.0, 0.25),
+                         (account.balance_available, account.balance_reserved, account.balance_consumed))
+        self.assertReconciled()
+
     def test_failed_write_rolls_back(self):
         before = self.avail("acc-ue1")
         with self.assertRaises(RuntimeError):

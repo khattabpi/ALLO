@@ -3,7 +3,9 @@ Reconciliation & Audit Engine for Telecom Rating and Prepaid Balance Subsystem.
 """
 
 from typing import Dict, Any, List
+from .balance_manager import CHARGED_LEG_SQL
 from .database import Database
+from .models import TERMINATING_SUFFIX
 
 class ReconciliationEngine:
     def __init__(self, db: Database = None):
@@ -64,17 +66,18 @@ class ReconciliationEngine:
             for dup in dup_records:
                 anomalies.append(f"Duplicate rated record detected: source_record_id='{dup['source_record_id']}' (count={dup['cnt']})")
 
-            # 3. Check for Duplicate CHARGE Transactions for the same usage event
-            cur.execute("""
-            SELECT reference_id, COUNT(*) as cnt 
-            FROM charging_transactions 
-            WHERE reference_type = 'rated_usage' 
-            GROUP BY reference_id 
+            # 3. Check for Duplicate CHARGE Transactions for the same leg, whether it was
+            #    charged directly or by consuming a reservation
+            cur.execute(f"""
+            SELECT {CHARGED_LEG_SQL} AS leg, COUNT(*) as cnt
+            FROM charging_transactions
+            WHERE transaction_type = 'CHARGE'
+            GROUP BY leg
             HAVING cnt > 1;
             """)
             dup_txs = cur.fetchall()
             for dtx in dup_txs:
-                anomalies.append(f"Duplicate charge transaction detected: reference_id='{dtx['reference_id']}' (count={dtx['cnt']})")
+                anomalies.append(f"Duplicate charge transaction detected: reference_id='{dtx['leg']}' (count={dtx['cnt']})")
 
             # 4. Check Aggregate Financials
             cur.execute("SELECT COALESCE(SUM(amount), 0) FROM charging_transactions WHERE transaction_type = 'TOPUP';")
@@ -84,7 +87,9 @@ class ReconciliationEngine:
             total_charges = abs(cur.fetchone()[0])
 
             # 5. Check CDR Coverage
-            cur.execute("SELECT COUNT(*) FROM rated_usage WHERE usage_source = 'kamailio_cdr' AND rating_status = 'RATED';")
+            # One CDR can have two rated legs, so count the originating one only
+            cur.execute("SELECT COUNT(*) FROM rated_usage WHERE usage_source = 'kamailio_cdr' AND rating_status = 'RATED' "
+                        "AND source_record_id NOT LIKE ?;", ("%" + TERMINATING_SUFFIX,))
             rated_cdrs_count = cur.fetchone()[0]
 
             unrated_cdrs = max(0, kamailio_cdrs_count - rated_cdrs_count) if kamailio_cdrs_count > 0 else 0

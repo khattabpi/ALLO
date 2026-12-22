@@ -78,10 +78,10 @@ The listener binds to `127.0.0.1` only. A non-loopback `CHARGING_HOST` (e.g. `0.
 | `POST` | `/v1/accounts/:id/topup` | Alias for account balance credit | `200`, `400`, `404` |
 | `GET` | `/v1/tariffs` | List all active tariff rules | `200` |
 | `POST` | `/v1/rating/quote` | Rate quote for voice duration or data units | `200`, `400`, `404` |
-| `POST` | `/v1/charging/events` | Direct rating & debit for completed call event (`session_id` and `duration` required; replays return `EXISTING`) | `200`, `400`, `402`, `404`, `500` |
-| `POST` | `/v1/charging/reserve` | Lock credit for an active call session | `200`, `400`, `402`, `404`, `409` |
-| `POST` | `/v1/charging/consume` | Finalize session charge with unused credit refund | `200`, `400`, `402`, `404` |
-| `POST` | `/v1/charging/refund` | Release unconsumed credit hold | `200`, `400`, `404` |
+| `POST` | `/v1/charging/events` | Rate and debit one leg of a completed call, or a data session (`session_id` and `duration` required; replays return `EXISTING`) | `200`, `400`, `402`, `403`, `404`, `500` |
+| `POST` | `/v1/charging/reserve` | Lock credit for an active call session | `200`, `400`, `402`, `403`, `404`, `409` |
+| `POST` | `/v1/charging/consume` | Finalize session charge with unused credit refund | `200`, `400`, `402`, `403`, `404`, `409` |
+| `POST` | `/v1/charging/refund` | Release unconsumed credit hold | `200`, `400`, `403`, `404`, `409` |
 | `GET` | `/v1/reconciliation` | Run multi-point financial audit | `200`, `500` |
 | `POST` | `/v1/fault/simulate` | Inject simulated crash for OTP supervisor recovery | `200` |
 
@@ -93,33 +93,31 @@ When an IMS call completes in [`scripts/test-ims-call.sh`](../../scripts/test-im
 1. SIP `INVITE` $\rightarrow$ `180 Ringing` $\rightarrow$ `200 OK` establishes the dialog.
 2. Bidirectional RTP audio stream is verified (25/25 packets, 0% loss).
 3. SIP `BYE` $\rightarrow$ `200 OK` terminates the session.
-4. `test-ims-call.sh` notifies the Erlang Charging Service:
+4. `test-ims-call.sh` sends one event per leg to the charging service. For the leg of the roaming recipient:
 
 ```bash
 POST /v1/charging/events
 Content-Type: application/json
 
 {
-  "call_id": "call-run-12345@10.46.0.22",
   "session_id": "call-run-12345@10.46.0.22",
+  "leg": "terminating",
   "caller": "sip:ue1@ims.lab",
   "callee": "sip:ue3@ims.lab",
-  "account_id": "acc-ue3",
   "service_type": "voice",
-  "duration": 10.0,
-  "destination": "roaming_vplmn"
+  "duration": 10.0
 }
 ```
 
-5. The Erlang Charging Server rates the call ($0.10 + 10 \times 0.04 = 0.5000\text{ LAB}$), debits `balance_available`, credits `balance_consumed`, records an immutable transaction in the journal, and returns `200 OK`.
+5. The caller, UE1, pays the domestic rate on the `originating` leg ($0.05 + 10 \times 0.02 = 0.2500\text{ LAB}$). The Erlang Charging Server rates the incoming leg of UE3 ($0.10 + 10 \times 0.04 = 0.5000\text{ LAB}$), debits `balance_available`, credits `balance_consumed`, records an immutable transaction in the journal, and returns `200 OK`.
 
 ---
 
 ## 5. Single-Charge Idempotency Guarantee
 
 If a network retry or duplicate event arrives with the same `call_id` / `session_id`, `charging_server` checks the transaction journal:
-- Detects existing `CHARGE` transaction with `reference_id == CallId`.
-- Returns `{ "status": "EXISTING", "message": "Call already charged (idempotent)" }`.
+- Detects an existing `CHARGE` transaction of the same leg (`reference_id` is the Call-ID, or `<Call-ID>#terminating`).
+- Returns `{ "status": "EXISTING", "message": "Leg already charged (idempotent)" }`.
 - **No duplicate debit is made**, preserving ledger integrity and balance conservation.
 
 ---

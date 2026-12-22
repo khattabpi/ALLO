@@ -17,7 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control Center: state-changing POSTs require a per-process CSRF token (`X-CSRF-Token`, served to the page and by `GET /api/csrf-token`), a same-origin `Origin`/`Referer`/`Sec-Fetch-Site` and a JSON body; every request requires an allowed `Host` (DNS rebinding); pages cannot be framed. A non-loopback `GUI_HOST` is refused unless `GUI_ALLOW_REMOTE=1`.
 - Charging API (Erlang and Python fallback): listens on `127.0.0.1` by default instead of all interfaces; a non-loopback `CHARGING_HOST` requires `CHARGING_ALLOW_REMOTE=1`. Cross-site browser requests (`Origin`, `Sec-Fetch-Site`), unknown `Host` headers and non-JSON bodies are rejected, so a web page can no longer credit accounts or call `/v1/fault/simulate`. The Python fallback no longer sends `Access-Control-Allow-Origin: *`.
 
+### Changed
+- Roaming billing: a call is billed per leg. A home caller now pays the domestic rate even when the recipient roams, and the roaming recipient pays its own incoming leg. Before, Erlang charged only UE3 and Python charged the caller the roaming rate. Rules in `docs/charging/charging-rules.md`; `tests/charging-cases.json` runs against both engines. Calls already rated are not billed again.
+- Charging API: `consume` and `refund` on a closed reservation return `409`, and data events require a `dnn`.
+
 ### Fixed
+- Charging: reserve + event + consume billed one session twice; the Python reconciliation did not notice. An unknown caller's call was charged to the recipient. `consume`/`refund` accepted another account. Inactive accounts were charged. Reservations never expired. A numeric top-up `reference_id` was credited on every retry (Erlang). Zero-second calls cost 0.07 (Erlang).
+- Charging: the Python API rejected every data event, and UE3 had no tariff for the IMS bearer (`tariff-premium-roaming-data-ims`, zero-rated like the others).
+- Exporter: calls to UE1 were missing from the call and revenue totals, and UE3 calls were priced with the standard roaming rate.
 - Charging accuracy: CDR duration starts at answer instead of at INVITE; calls are keyed by Call-ID, caller and start time instead of a row id that restarts (already rated calls are recognised and not charged again); data usage is charged for new bytes on every run instead of once ever; the Erlang ledger survives restarts.
 - Erlang charging: malformed requests (replayed Call-ID with an unknown account, string/array units, non-binary caller/callee) crashed `charging_server`, and the supervisor restart re-seeded every balance. Inputs are validated and unexpected exceptions are answered with `internal_error` while the ledger is kept.
 - Erlang charging: a non-numeric `actual_charge` was treated as 0 (full refund); a missing `duration` was charged as 10 s; negative durations were billed. All are rejected now.

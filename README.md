@@ -267,7 +267,7 @@ flowchart LR
     GUI --> API --> AUDIT
 ~~~
 
-Tariff selection uses service type, destination classification (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
+Each leg of a call is billed separately: the caller pays the originating leg, and a roaming recipient pays its own incoming leg. Both engines follow [Charging Rules](docs/charging/charging-rules.md) and are tested against the same cases (`tests/charging-cases.json`). Tariff selection uses service type, where the paying subscriber is served (domestic or `roaming_vplmn`), rate plan, and—for data—DNN. Voice rules support setup charges, minimum billable time, and ceiling increments; data rules use byte quantities and configured granularity. The configured currency label is `LAB`.
 
 The charging model demonstrates reservations, consumption, refunds/releases, idempotent references, and account reconciliation. The Python offline database is persistent SQLite; the Erlang service keeps its own ledger file, seeded from configured defaults on first start. Do not assume every endpoint uses the same persistence store.
 

@@ -11,8 +11,17 @@ import math
 import uuid
 import datetime
 from typing import Optional, Dict, Any, List, Tuple
-from .models import Account, Transaction, Reservation, RatedEvent
+from .models import Account, Transaction, Reservation, RatedEvent, TERMINATING_SUFFIX
 from .database import Database
+
+HOLD_TTL_SECONDS = 3600
+# Mark the opening balance in the ledger, so they cannot be used as a top-up reference
+RESERVED_REFERENCES = ("init", "initial_seed")
+# The leg a CHARGE belongs to. Consumed reservations are stored under the reservation id.
+CHARGED_LEG_SQL = """
+    CASE WHEN reference_type = 'reservation_consumed'
+         THEN (SELECT session_id FROM charging_reservations r WHERE r.id = reference_id)
+         ELSE reference_id END"""
 
 
 def _finite_number(value: Any) -> Optional[float]:
@@ -30,6 +39,50 @@ def _finite_number(value: Any) -> Optional[float]:
 class BalanceManager:
     def __init__(self, db: Optional[Database] = None):
         self.db = db or Database()
+
+    @staticmethod
+    def _find_charge(con, key: str, account_id: Optional[str] = None) -> Optional[Transaction]:
+        """The CHARGE already booked for a leg, directly or by consuming a reservation.
+
+        Older ledgers stored a roaming callee's incoming charge under the plain session
+        id, so with ``account_id`` that entry also counts as its terminating leg.
+        """
+        session_id = key[:-len(TERMINATING_SUFFIX)] if key.endswith(TERMINATING_SUFFIX) else None
+        row = con.execute(f"""
+            SELECT * FROM charging_transactions WHERE transaction_type = 'CHARGE' AND
+            ({CHARGED_LEG_SQL} = ? OR ({CHARGED_LEG_SQL} = ? AND account_id = ?)) ORDER BY rowid LIMIT 1;
+            """, (key, session_id, account_id)).fetchone()
+        return Transaction(**dict(row)) if row else None
+
+    def find_charge(self, key: str, account_id: Optional[str] = None) -> Optional[Transaction]:
+        with self.db.get_connection() as con:
+            return self._find_charge(con, key, account_id)
+
+    def find_reservation(self, key: str) -> Optional[Reservation]:
+        """The newest reservation of a leg, open or closed."""
+        with self.db.get_connection() as con:
+            row = con.execute("SELECT * FROM charging_reservations WHERE session_id = ? ORDER BY rowid DESC LIMIT 1;",
+                              (key,)).fetchone()
+        return Reservation(**dict(row)) if row else None
+
+    def expire_reservations(self) -> None:
+        """Releases holds older than HOLD_TTL_SECONDS. The API calls this before every request."""
+        with self.db.get_connection() as con:
+            due = self._due_reservations(con)
+        if due:
+            with self.db.transaction() as con:
+                self._expire_reservations(con)
+
+    @staticmethod
+    def _due_reservations(con) -> List[Reservation]:
+        limit = datetime.datetime.utcnow() - datetime.timedelta(seconds=HOLD_TTL_SECONDS)
+        rows = con.execute("SELECT * FROM charging_reservations WHERE status = 'ACTIVE' AND created_at <= ?;",
+                           (limit.isoformat(),)).fetchall()
+        return [Reservation(**dict(r)) for r in rows]
+
+    def _expire_reservations(self, con) -> None:
+        for res in self._due_reservations(con):
+            self._release(con, res, "EXPIRED")
 
     def get_account(self, account_id: str) -> Optional[Account]:
         """Fetches account by ID, IMSI, or SIP URI."""
@@ -53,6 +106,8 @@ class BalanceManager:
         amount_f = _finite_number(amount)
         if amount_f is None or amount_f <= 0:
             return False, "Top-up amount must be a finite, strictly positive number.", None
+        if reference_id in RESERVED_REFERENCES:
+            return False, f"Reference '{reference_id}' is reserved for the opening balance.", None
         amount_f = round(amount_f, 4)
 
         with self.db.transaction() as con:
@@ -100,19 +155,23 @@ class BalanceManager:
             return True, f"Successfully topped up {amount_f:.2f} {acc.currency}. New balance: {bal_after:.2f}", tx
 
     def debit_account(self, account_id: str, rated_event: RatedEvent) -> Tuple[bool, str, Optional[Transaction]]:
-        """Debits account for a rated usage event with ACID transaction and idempotency protection."""
+        """Books the one charge of a leg (``usage_id``) with ACID and idempotency protection.
+
+        An active hold for the leg pays first and is closed; what is left of it goes
+        back to the available balance.
+        """
         amount = _finite_number(rated_event.total_charge)
         if amount is None or amount < 0:
             return False, f"Invalid rated charge for usage event '{rated_event.usage_id}'.", None
 
         with self.db.transaction() as con:
+            self._expire_reservations(con)
             cur = con.cursor()
 
-            # 1. Idempotency Check: Was this source record already charged?
-            cur.execute("SELECT * FROM charging_transactions WHERE reference_type = 'rated_usage' AND reference_id = ?;", (rated_event.usage_id,))
-            existing_tx = cur.fetchone()
+            # 1. Idempotency Check: Was this leg already charged?
+            existing_tx = self._find_charge(con, rated_event.usage_id, account_id)
             if existing_tx:
-                return True, f"Idempotent: Usage event '{rated_event.usage_id}' already charged in transaction {existing_tx['id']}.", Transaction(**dict(existing_tx))
+                return True, f"Idempotent: Usage event '{rated_event.usage_id}' already charged in transaction {existing_tx.id}.", existing_tx
 
             # 2. Check Account
             cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (account_id,))
@@ -122,8 +181,16 @@ class BalanceManager:
 
             acc = Account(**dict(row))
 
+            hold = cur.execute("SELECT * FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';",
+                               (rated_event.usage_id,)).fetchone()
+            if hold and hold["account_id"] != acc.id:
+                return False, f"Account '{acc.id}' does not match the reservation of this session.", None
+            if not hold and acc.status != "ACTIVE":
+                return False, f"Account '{acc.id}' is not active.", None
+            held = hold["reserved_amount"] if hold else 0.0
+
             # 3. Check Balance
-            if acc.balance_available < amount:
+            if round(acc.balance_available + held - amount, 4) < 0:
                 now_str = datetime.datetime.utcnow().isoformat()
                 # Record rejected rating in rated_usage (committed with this transaction)
                 cur.execute("""
@@ -142,16 +209,20 @@ class BalanceManager:
 
             # 4. Perform Atomic Balance Deduction
             bal_before = acc.balance_available
-            bal_after = round(bal_before - amount, 4)
+            bal_after = round(bal_before + held - amount, 4)
+            reserved_after = round(acc.balance_reserved - held, 4)
             consumed_after = round(acc.balance_consumed + amount, 4)
             now_str = datetime.datetime.utcnow().isoformat()
             tx_id = f"tx-chg-{uuid.uuid4().hex[:8]}"
 
             cur.execute("""
             UPDATE charging_accounts
-            SET balance_available = ?, balance_consumed = ?, updated_at = ?
+            SET balance_available = ?, balance_reserved = ?, balance_consumed = ?, updated_at = ?
             WHERE id = ?;
-            """, (bal_after, consumed_after, now_str, acc.id))
+            """, (bal_after, reserved_after, consumed_after, now_str, acc.id))
+            if hold:
+                cur.execute("UPDATE charging_reservations SET consumed_amount = ?, status = 'CONSUMED', updated_at = ? "
+                            "WHERE id = ?;", (amount, now_str, hold["id"]))
 
             # 5. Insert Rated Usage Record
             usage_src = getattr(rated_event, "usage_source", None) or "kamailio_cdr"
@@ -193,8 +264,11 @@ class BalanceManager:
         if amount is None or amount <= 0:
             return False, "Reservation amount must be a finite, strictly positive number.", None
         amount = round(amount, 4)
+        if amount <= 0:
+            return False, "Reservation amount must be a finite, strictly positive number.", None
 
         with self.db.transaction() as con:
+            self._expire_reservations(con)
             cur = con.cursor()
             cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (account_id,))
             row = cur.fetchone()
@@ -206,8 +280,12 @@ class BalanceManager:
             cur.execute("SELECT id FROM charging_reservations WHERE session_id = ? AND status = 'ACTIVE';", (session_id,))
             if cur.fetchone():
                 return False, f"Duplicate active reservation for session '{session_id}'.", None
+            if self._find_charge(con, session_id):
+                return False, f"Session '{session_id}' is already charged.", None
 
             acc = Account(**dict(row))
+            if acc.status != "ACTIVE":
+                return False, f"Account '{acc.id}' is not active.", None
             if acc.balance_available < amount:
                 return False, f"Insufficient balance to reserve {amount:.2f} (available: {acc.balance_available:.2f})", None
 
@@ -245,7 +323,21 @@ class BalanceManager:
             )
             return True, f"Reserved {amount:.2f} for session {session_id}", res
 
-    def consume_reservation(self, reservation_id: str, actual_amount: float, usage_id: str) -> Tuple[bool, str, Optional[Transaction]]:
+    @staticmethod
+    def _open_reservation(con, reservation_id: str, account_id: Optional[str]) -> Tuple[Optional[Reservation], str]:
+        """The reservation if ``account_id`` (when given) may settle it now, else the reason why not."""
+        row = con.execute("SELECT * FROM charging_reservations WHERE id = ?;", (reservation_id,)).fetchone()
+        if not row:
+            return None, f"Reservation '{reservation_id}' not found."
+        res = Reservation(**dict(row))
+        if account_id is not None and account_id != res.account_id:
+            return None, f"Account '{account_id}' does not match the reservation of this session."
+        if res.status != "ACTIVE":
+            return None, f"Reservation '{reservation_id}' is already {res.status.lower()}."
+        return res, ""
+
+    def consume_reservation(self, reservation_id: str, actual_amount: float, usage_id: str,
+                            account_id: Optional[str] = None) -> Tuple[bool, str, Optional[Transaction]]:
         """Consumes a reservation upon session completion, adjusting the actual charge and refunding unused reserve."""
         actual = _finite_number(actual_amount)
         if actual is None or actual < 0:
@@ -253,13 +345,13 @@ class BalanceManager:
         actual = round(actual, 4)
 
         with self.db.transaction() as con:
+            self._expire_reservations(con)
             cur = con.cursor()
-            cur.execute("SELECT * FROM charging_reservations WHERE id = ? AND status = 'ACTIVE';", (reservation_id,))
-            res_row = cur.fetchone()
-            if not res_row:
-                return False, f"Active reservation '{reservation_id}' not found.", None
-
-            res = Reservation(**dict(res_row))
+            res, problem = self._open_reservation(con, reservation_id, account_id)
+            if not res:
+                return False, problem, None
+            if self._find_charge(con, res.session_id):
+                return False, f"Session '{res.session_id}' is already charged.", None
             cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (res.account_id,))
             acc = Account(**dict(cur.fetchone()))
 
@@ -315,52 +407,56 @@ class BalanceManager:
             )
             return True, f"Consumed {actual:.4f}. New available balance: {bal_avail_after:.2f}", tx
 
-    def release_reservation(self, reservation_id: str) -> Tuple[bool, str, Optional[Transaction]]:
+    def release_reservation(self, reservation_id: str,
+                            account_id: Optional[str] = None) -> Tuple[bool, str, Optional[Transaction]]:
         """Releases an unconsumed reservation back to available balance."""
         with self.db.transaction() as con:
-            cur = con.cursor()
-            cur.execute("SELECT * FROM charging_reservations WHERE id = ? AND status = 'ACTIVE';", (reservation_id,))
-            res_row = cur.fetchone()
-            if not res_row:
-                return False, f"Active reservation '{reservation_id}' not found.", None
-
-            res = Reservation(**dict(res_row))
-            cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (res.account_id,))
-            acc = Account(**dict(cur.fetchone()))
-
-            bal_avail_after = round(acc.balance_available + res.reserved_amount, 4)
-            bal_res_after = round(acc.balance_reserved - res.reserved_amount, 4)
-            now_str = datetime.datetime.utcnow().isoformat()
-            tx_id = f"tx-rel-{uuid.uuid4().hex[:8]}"
-
-            cur.execute("""
-            UPDATE charging_accounts
-            SET balance_available = ?, balance_reserved = ?, updated_at = ?
-            WHERE id = ?;
-            """, (bal_avail_after, bal_res_after, now_str, acc.id))
-
-            cur.execute("""
-            UPDATE charging_reservations
-            SET status = 'RELEASED', updated_at = ?
-            WHERE id = ?;
-            """, (now_str, res.id))
-
-            cur.execute("""
-            INSERT INTO charging_transactions
-            (id, account_id, transaction_type, amount, balance_before, balance_after, reference_type, reference_id, description, created_at)
-            VALUES (?, ?, 'RELEASE', 0.0, ?, ?, 'reservation_released', ?, ?, ?);
-            """, (
-                tx_id, acc.id, acc.balance_available, bal_avail_after,
-                res.id, f"Released reservation hold: {res.reserved_amount:.2f}", now_str
-            ))
-
-            tx = Transaction(
-                id=tx_id, account_id=acc.id, transaction_type="RELEASE",
-                amount=0.0, balance_before=acc.balance_available,
-                balance_after=bal_avail_after, reference_type="reservation_released",
-                reference_id=res.id, description=f"Released reservation {res.id}", created_at=now_str
-            )
+            self._expire_reservations(con)
+            res, problem = self._open_reservation(con, reservation_id, account_id)
+            if not res:
+                return False, problem, None
+            tx = self._release(con, res, "RELEASED")
             return True, f"Released {res.reserved_amount:.2f} back to available balance.", tx
+
+    @staticmethod
+    def _release(con, res: Reservation, new_status: str) -> Transaction:
+        cur = con.cursor()
+        cur.execute("SELECT * FROM charging_accounts WHERE id = ?;", (res.account_id,))
+        acc = Account(**dict(cur.fetchone()))
+
+        bal_avail_after = round(acc.balance_available + res.reserved_amount, 4)
+        bal_res_after = round(acc.balance_reserved - res.reserved_amount, 4)
+        now_str = datetime.datetime.utcnow().isoformat()
+        tx_id = f"tx-rel-{uuid.uuid4().hex[:8]}"
+
+        cur.execute("""
+        UPDATE charging_accounts
+        SET balance_available = ?, balance_reserved = ?, updated_at = ?
+        WHERE id = ?;
+        """, (bal_avail_after, bal_res_after, now_str, acc.id))
+
+        cur.execute("""
+        UPDATE charging_reservations
+        SET status = ?, updated_at = ?
+        WHERE id = ?;
+        """, (new_status, now_str, res.id))
+
+        cur.execute("""
+        INSERT INTO charging_transactions
+        (id, account_id, transaction_type, amount, balance_before, balance_after, reference_type, reference_id, description, created_at)
+        VALUES (?, ?, 'RELEASE', 0.0, ?, ?, 'reservation_released', ?, ?, ?);
+        """, (
+            tx_id, acc.id, acc.balance_available, bal_avail_after,
+            res.id, f"Reservation hold {new_status}: {res.reserved_amount:.2f}", now_str
+        ))
+
+        tx = Transaction(
+            id=tx_id, account_id=acc.id, transaction_type="RELEASE",
+            amount=0.0, balance_before=acc.balance_available,
+            balance_after=bal_avail_after, reference_type="reservation_released",
+            reference_id=res.id, description=f"Reservation {res.id} {new_status}", created_at=now_str
+        )
+        return tx
 
     def get_account_transactions(self, account_id: str) -> List[Transaction]:
         """Fetches complete transaction ledger for an account."""

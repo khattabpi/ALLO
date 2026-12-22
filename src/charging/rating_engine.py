@@ -6,7 +6,7 @@ import math
 import uuid
 import datetime
 from typing import Optional, Dict, Any, Tuple
-from .models import UsageEvent, RatedEvent, Tariff, Account
+from .models import UsageEvent, RatedEvent, Tariff, Account, TERMINATING
 from .database import Database
 
 class RatingEngine:
@@ -29,51 +29,21 @@ class RatingEngine:
         return None
 
     def resolve_account(self, event: UsageEvent) -> Optional[Account]:
-        """Resolves charging account for the event's caller."""
-        if event.caller_uri:
-            acc = self.lookup_account_by_identifier(event.caller_uri)
-            if acc:
-                return acc
-        if event.caller_id:
-            acc = self.lookup_account_by_identifier(event.caller_id)
+        """The payer: the callee for a terminating leg, otherwise the caller."""
+        if event.leg == TERMINATING:
+            identifiers = (event.callee_uri, event.callee_id)
+        else:
+            identifiers = (event.caller_uri, event.caller_id)
+        for identifier in identifiers:
+            acc = self.lookup_account_by_identifier(identifier)
             if acc:
                 return acc
         return None
 
     def classify_destination(self, event: UsageEvent, account: Account) -> str:
-        """
-        Determines if the session is domestic or roaming based on:
-        1. Caller's serving PLMN vs Home PLMN (Originating Roaming)
-        2. Callee's serving PLMN vs Home PLMN (Terminating Roaming)
-        3. Event origin/destination PLMN indicators
-        """
-        # 1. Check if caller is roaming (Serving PLMN != Home PLMN)
-        caller_serving_plmn = event.origin_plmn or account.serving_plmn
-        if caller_serving_plmn and caller_serving_plmn != account.plmn:
-            return "roaming_vplmn"
-
-        # 2. Check Voice Destination
-        if event.service_type == "voice":
-            callee_id = event.callee_uri or event.callee_id
-            if callee_id:
-                callee_acc = self.lookup_account_by_identifier(callee_id)
-                if callee_acc:
-                    callee_serving_plmn = event.destination_plmn or callee_acc.serving_plmn
-                    if callee_serving_plmn and callee_serving_plmn != callee_acc.plmn:
-                        return "roaming_vplmn"
-                    # If callee is in an external network outside home PLMN group
-                    if callee_acc.plmn != account.plmn and not (account.plmn.startswith("602/") and callee_acc.plmn.startswith("602/")):
-                        return "roaming_vplmn"
-
-            if event.destination_plmn and event.destination_plmn != account.plmn and not (account.plmn.startswith("602/") and event.destination_plmn.startswith("602/")):
-                return "roaming_vplmn"
-
-        # 3. Check Data Destination
-        elif event.service_type == "data":
-            if event.origin_plmn and event.origin_plmn != account.plmn:
-                return "roaming_vplmn"
-
-        return "domestic"
+        """Price class: where the paying subscriber is served, never where the other party is."""
+        serving_plmn = event.origin_plmn or account.serving_plmn
+        return "roaming_vplmn" if serving_plmn and serving_plmn != account.plmn else "domestic"
 
     def select_tariff(self, rate_plan_id: str, service_type: str, destination_type: str, dnn: str = "any") -> Optional[Tariff]:
         """Selects the best matching tariff rule."""
@@ -116,11 +86,19 @@ class RatingEngine:
                 total_charge=0.0,
                 currency="LAB",
                 rating_status="REJECTED",
-                rejection_reason=f"Unable to resolve charging account for caller: uri={event.caller_uri}, id={event.caller_id}",
+                rejection_reason=f"Unable to resolve charging account for {event.leg} leg: caller={event.caller_uri or event.caller_id}, callee={event.callee_uri or event.callee_id}",
                 rating_explanation="Rating failed: Unidentified subscriber."
             )
 
         destination_type = self.classify_destination(event, account)
+        if event.leg == TERMINATING and destination_type == "domestic":
+            return RatedEvent(
+                id=f"rated-{event.id}", usage_id=event.id, account_id=account.id,
+                service_type=event.service_type, destination_type=destination_type, tariff_id="NONE",
+                raw_quantity=event.duration_seconds, billable_units=0.0, setup_charge=0.0,
+                duration_charge=0.0, total_charge=0.0, currency=account.currency, rating_status="NOT_CHARGED",
+                rating_explanation="Not charged: the recipient is in the home network"
+            )
         dnn = event.dnn or "any"
         tariff = self.select_tariff(account.rate_plan, event.service_type, destination_type, dnn)
 

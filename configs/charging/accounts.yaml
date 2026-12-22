@@ -36,8 +36,8 @@ accounts:
 
   - id: "acc-test-broke"
     name: "Zero Balance Test Subscriber"
-    imsi: "999990000000099"
-    msisdn: "+201099999999"
+    imsi: "602030000000999"
+    msisdn: "+201000000999"
     sip_uri: "sip:broke@ims.lab"
     plmn: "602/03"
     rate_plan: "standard-prepaid"

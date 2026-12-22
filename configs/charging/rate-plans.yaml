@@ -22,4 +22,4 @@ rate_plans:
       - "tariff-domestic-data-internet"
       - "tariff-domestic-data-ims"
       - "tariff-premium-roaming-data"
-      - "tariff-roaming-data-ims"
+      - "tariff-premium-roaming-data-ims"

@@ -107,3 +107,15 @@ tariffs:
     min_units: 1024
     granularity_units: 1024
     rounding_policy: "CEIL"
+
+  - id: "tariff-premium-roaming-data-ims"
+    rate_plan_id: "premium-roaming"
+    service_type: "data"
+    destination_type: "roaming_vplmn"
+    dnn: "ims"
+    setup_charge: 0.00
+    unit_rate: 0.00              # Zero-rated, like the IMS bearer of every other plan
+    unit_size: 1048576
+    min_units: 1024
+    granularity_units: 1024
+    rounding_policy: "CEIL"

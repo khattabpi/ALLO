@@ -160,6 +160,8 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
 
 ## 4. Prepaid Session Credit Control
 
+All three calls accept an optional `leg` (`originating`, the default, or `terminating`). A hold expires after one hour. See [Charging Rules](charging-rules.md).
+
 ### 4.1 Reserve Session Balance
 - **Endpoint:** `POST /v1/charging/reserve`
 - **Payload:**
@@ -275,8 +277,10 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
 - **Endpoint:** `POST /v1/charging/events` (alias `POST /v1/charging/call`)
 - **Required:** `session_id` or `call_id` (the idempotency key; JSON numbers are
   normalised to strings) and `duration` (alias `duration_seconds` or `units`).
-- **Optional:** `account_id` (otherwise resolved from `caller` / `callee`),
-  `destination`, `service_type` (default `voice`), `dnn` (default `ims`).
+- **Optional:** `leg` (`originating` or `terminating`), `account_id` (must be the caller, or the
+  callee for the terminating leg; otherwise resolved from them), `service_type` (default `voice`).
+- **Data:** `service_type: "data"` requires `dnn`; the quantity is in bytes.
+- One request bills one leg. Who pays and how much is in [Charging Rules](charging-rules.md).
 
 ```json
 {
@@ -292,7 +296,8 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
 - **First request:** `200 OK` with `"status": "CHARGED"`, `transaction_id`,
   `tariff_id`, `destination_type` (the classification the tariff was selected
   with), `total_charge`, `available_balance` and `consumed_balance`.
-- **Replay of the same Call-ID:** `200 OK` with `"status": "EXISTING"`; the
+- **Nothing due** (recipient at home, zero seconds): `200 OK` with `"status": "NOT_CHARGED"`.
+- **Replay of the same leg:** `200 OK` with `"status": "EXISTING"`; the
   response reports the account, `transaction_id` and `total_charge` of the
   original CHARGE entry, and no second debit is made — even if the replay names
   a different or unknown account.
@@ -306,7 +311,11 @@ The Erlang/OTP Charging Service exposes a high-performance HTTP REST API on port
 | Non-numeric, negative or non-finite usage quantity | `400` | `... invalid_units` |
 | `caller` / `callee` / `session_id` of the wrong JSON type | `400` | `... invalid_caller` / `invalid_callee` / `invalid_session_id` |
 | Non-numeric or negative `actual_charge` on `/v1/charging/consume` | `400` | `... invalid_charge_amount` (reservation stays `ACTIVE`) |
-| Account cannot be resolved | `404` | `Account not found` |
+| Data event without `dnn` | `400` | `... missing_dnn` |
+| Account or caller cannot be resolved | `404` | `Account not found` |
+| `account_id` is not the paying party, or does not hold the reservation | `403` | `... account_mismatch` |
+| Account is not `ACTIVE` and has no open hold for the leg | `403` | `... account_not_active` |
+| Leg already charged, or its reservation is consumed, released or expired | `409` | `... already_charged`, `reservation_...` |
 | Charge exceeds available balance | `402` | `Insufficient balance for call charging` |
 | Unexpected exception while handling the request | `500` | `... internal_error` |
 
